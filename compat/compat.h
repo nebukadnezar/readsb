@@ -30,6 +30,14 @@
 #include "apple/stat_compat.h"
 #include "apple/thread_compat.h"
 
+#elif defined(__CYGWIN__)
+
+#define NO_EVENT_FD
+
+# include <endian.h>
+
+#include "cygwin/compat.h"
+
 #else // other platforms
 
 # include <endian.h>

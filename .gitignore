@@ -9,3 +9,8 @@ oneoff/decode_comm_b
 readsb
 viewadsb
 .version
+build-tmp/
+dist/
+smoke.*/
+*.exe
+librtlsdr/

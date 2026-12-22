@@ -1727,8 +1727,10 @@ static void feedIcmpInit(void) {
         return;
     }
     fcntl(feedIcmpFd, F_SETFL, fcntl(feedIcmpFd, F_GETFL, 0) | O_NONBLOCK);
+#ifndef __CYGWIN__ // no SO_TIMESTAMP
     int one = 1;
     setsockopt(feedIcmpFd, SOL_SOCKET, SO_TIMESTAMP, &one, sizeof(one));
+#endif
     feedIcmpIdent = (uint16_t) (getpid() & 0xffff);
 #ifdef __linux__
     if (dgram) {
@@ -1795,6 +1797,9 @@ static void feedIcmpPoll(int64_t now) {
             break;
         }
         int64_t rxTime = now;
+#ifdef __CYGWIN__
+        rxTime = mstime(); // no SO_TIMESTAMP
+#else
         for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
             if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_TIMESTAMP) {
                 struct timeval tv;
@@ -1802,6 +1807,7 @@ static void feedIcmpPoll(int64_t now) {
                 rxTime = (int64_t) tv.tv_sec * 1000 + tv.tv_usec / 1000;
             }
         }
+#endif
         int off = 0;
         if (n >= 20 && (buf[0] >> 4) == 4) {
             off = (buf[0] & 0x0f) * 4; // macOS / raw sockets deliver the IP header too
