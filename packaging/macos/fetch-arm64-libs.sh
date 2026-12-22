@@ -6,21 +6,30 @@
 set -euo pipefail
 
 tag=${1:?bottle tag}
-prefix=/opt/homebrew
+prefix=${FETCH_PREFIX:-/opt/homebrew}
 formulae="librtlsdr libusb zstd"
 
 if [ -e "$prefix" ]; then
     echo "$prefix exists already, not touching it" >&2
     exit 1
 fi
-sudo mkdir -p "$prefix"
-sudo chown "$(id -un)" "$prefix"
+mkdir -p "$prefix" 2>/dev/null || { sudo mkdir -p "$prefix" && sudo chown "$(id -un)" "$prefix"; }
 mkdir -p "$prefix/Cellar" "$prefix/opt" "$prefix/lib" "$prefix/include"
 
 for formula in $formulae; do
-    brew fetch --force --bottle-tag="$tag" "$formula"
-    bottle=$(brew --cache --bottle-tag="$tag" "$formula")
+    # brew fetch only knows the bottles of the machine it runs on, so ask the
+    # formula API for the address and take the file from the registry directly
+    bottle=$(mktemp)
+    info=$(curl -fsSL "https://formulae.brew.sh/api/formula/$formula.json" | python3 -c '
+import json, sys
+f = json.load(sys.stdin)["bottle"]["stable"]["files"][sys.argv[1]]
+print(f["url"], f["sha256"])' "$tag")
+    url=${info% *}
+    sum=${info#* }
+    curl -fsSL -H "Authorization: Bearer QQ==" "$url" -o "$bottle"
+    echo "$sum  $bottle" | shasum -a 256 -c -
     tar -xzf "$bottle" -C "$prefix/Cellar"
+    rm -f "$bottle"
     keg=$(echo "$prefix/Cellar/$formula"/*)
     [ -d "$keg" ] || { echo "no keg for $formula" >&2; exit 1; }
     ln -s "$keg" "$prefix/opt/$formula"
