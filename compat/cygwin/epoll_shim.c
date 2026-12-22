@@ -313,6 +313,17 @@ int epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout)
         pthread_mutex_lock(&lock);
 
         if (res < 0) {
+            if (pollErrno == EBADF && !in->dead && fdIsOpen(epfd)) {
+                // Cygwin fails the whole poll() when another thread closes one of the
+                // descriptors while it runs (linux reports POLLNVAL for that one).
+                // Drop what is closed and wait again with the current set.
+                for (int i = in->count - 1; i >= 0; i--) {
+                    if (!fdIsOpen(in->watches[i].fd)) {
+                        removeWatch(in, i);
+                    }
+                }
+                goto again;
+            }
             err = pollErrno;
             break;
         }
@@ -354,6 +365,7 @@ int epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout)
             }
         }
 
+again:
         if (found > 0 || timeout == 0) {
             break;
         }
