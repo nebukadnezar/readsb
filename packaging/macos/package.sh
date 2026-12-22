@@ -9,10 +9,20 @@ cd "$(dirname "$0")/../.."
 
 here=packaging/macos
 version=$(tr -d '[:space:]' < version)
-arch=$(uname -m)
+# TARGET_ARCH=arm64 on an Intel Mac builds for Apple silicon, with the libraries
+# from packaging/macos/fetch-arm64-libs.sh in /opt/homebrew
+host_arch=$(uname -m)
+arch=${TARGET_ARCH:-$host_arch}
 name="readsb-realtraffic-$version-macos-$arch"
 out="dist/$name"
-prefix=$(brew --prefix)
+if [ "$arch" = "$host_arch" ]; then
+    prefix=$(brew --prefix)
+    cross_cc=""
+else
+    prefix=/opt/homebrew
+    # the Makefile sets this define from uname -m, which is the build machine
+    cross_cc="cc -arch $arch -DSC16Q11_TABLE_BITS=8"
+fi
 
 fail() {
     echo "package.sh: $*" >&2
@@ -24,8 +34,14 @@ export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-$(sw_vers -productV
 
 make clean
 # leave room for the changed library names
-LDFLAGS="-Wl,-headerpad_max_install_names" \
-    make -j"$(sysctl -n hw.ncpu)" RTLSDR=yes RTLSDR_PREFIX="$prefix"
+if [ -n "$cross_cc" ]; then
+    LDFLAGS="-Wl,-headerpad_max_install_names" \
+        make -j"$(sysctl -n hw.ncpu)" RTLSDR=yes RTLSDR_PREFIX="$prefix" CC="$cross_cc"
+else
+    LDFLAGS="-Wl,-headerpad_max_install_names" \
+        make -j"$(sysctl -n hw.ncpu)" RTLSDR=yes RTLSDR_PREFIX="$prefix"
+fi
+file readsb | grep -q "$arch" || fail "readsb is not built for $arch"
 
 rm -rf "$out" "$out.zip"
 mkdir -p "$out/lib" "$out/licenses"
@@ -126,7 +142,11 @@ for file in "$out"/lib/*.dylib "$out/readsb" "$out/viewadsb"; do
         fail "$file still links to a library outside of the package"
     fi
 done
-env -u DYLD_LIBRARY_PATH "$out/readsb" --version
+if [ "$arch" = "$host_arch" ]; then
+    env -u DYLD_LIBRARY_PATH "$out/readsb" --version
+else
+    echo "built for $arch on $host_arch, not started here"
+fi
 
 (cd dist && zip -qry "$name.zip" "$name")
 echo "created dist/$name.zip"
