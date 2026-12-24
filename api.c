@@ -181,19 +181,6 @@ static int filterWithPos(struct apiEntry *haystack, int haylen, struct apiEntry 
     }
     return count;
 }
-static int filterSquawk(struct apiEntry *haystack, int haylen, struct apiEntry *matches, size_t *alloc, unsigned squawk)  {
-    int count = 0;
-
-    for (int i = 0; i < haylen; i++) {
-        struct apiEntry *e = &haystack[i];
-        //fprintf(stderr, "%04x %04x\n", options->squawk, e->bin.squawk);
-        if (e->bin.squawk == squawk && e->bin.squawk_valid) {
-            matches[count++] = *e;
-            *alloc += e->jsonOffset.len;
-        }
-    }
-    return count;
-}
 
 static int filterCallsignPrefix(struct apiEntry *haystack, int haylen, struct apiEntry *matches, size_t *alloc, char *callsign_prefix) {
     int count = 0;
@@ -368,6 +355,24 @@ static int findHexList(struct apiBuffer *buffer, uint32_t *hexList, int hexCount
     }
     return count;
 }
+static int filterSquawkList(struct apiEntry *haystack, int haylen, unsigned *squawkList, int squawkCount,
+                          struct apiEntry *matches, size_t *alloc) {
+    int count = 0;
+    for (int j = 0; j < haylen; j++) {
+        struct apiEntry *e = &haystack[j];
+        if (!e->bin.squawk_valid) {
+            continue;
+        }
+        for (int k = 0; k < squawkCount; k++) {
+            if (e->bin.squawk == squawkList[k]) {
+                matches[count++] = *e;
+                *alloc += e->jsonOffset.len;
+                break;
+            }
+        }
+    }
+    return count;
+}
 static int findInCircle(struct apiEntry *haystack, int haylen, struct apiOptions *options, struct apiEntry *matches, size_t *alloc) {
     struct apiCircle *circle = &options->circle;
     struct range r[2];
@@ -471,11 +476,22 @@ static struct apiEntry *apiAlloc(int count) {
     return buf;
 }
 
-static struct char_buffer apiReq(struct apiThread *thread, struct apiOptions *options) {
+// Read locks the buffer the flip points at without blocking on the lock.  The locks
+// are initialised once (checked in apiBufferInit()), so tryrdlock can only fail with
+// EBUSY or EAGAIN: apiUpdate() is rebuilding the buffer because the flip moved on
+// after it was loaded, or the reader count is saturated.  Both are transient, so
+// reload the flip and retry.  A reader descheduled after the load may also lock a
+// buffer that was rebuilt meanwhile; that is a complete, newer snapshot.
+static struct apiBuffer *apiBufferAcquire(int flipIndex) {
+    for (;;) {
+        struct apiBuffer *buffer = &Modes.apiBuffer[atomic_load(&Modes.apiFlip[flipIndex])];
+        if (pthread_rwlock_tryrdlock(&buffer->lock) == 0) {
+            return buffer;
+        }
+    }
+}
 
-    int flip = atomic_load(&Modes.apiFlip[thread->index]);
-
-    struct apiBuffer *buffer = &Modes.apiBuffer[flip];
+static struct char_buffer apiReqBuffer(struct apiThread *thread, struct apiOptions *options, struct apiBuffer *buffer) {
     struct apiEntry *haystack;
     int haylen;
     struct range pos_range;
@@ -547,6 +563,10 @@ static struct char_buffer apiReq(struct apiThread *thread, struct apiOptions *op
         doFree = 1; matches = apiAlloc(haylen); if (!matches) { return cb; };
 
         count = filterTypeList(haystack, haylen, options->typeList, options->typeCount, matches, &alloc);
+    } else if (options->is_squawkList) {
+        doFree = 1; matches = apiAlloc(haylen); if (!matches) { return cb; };
+
+        count = filterSquawkList(haystack, haylen, options->squawkList, options->squawkCount, matches, &alloc);
     } else if (options->all || options->all_with_pos) {
         struct range range;
         if (options->all) {
@@ -572,14 +592,6 @@ static struct char_buffer apiReq(struct apiThread *thread, struct apiOptions *op
         }
     }
 
-    if (options->filter_squawk) {
-        struct apiEntry *filtered = apiAlloc(count); if (!filtered) { return cb; }
-
-        size_t alloc = alloc_base;
-        count = filterSquawk(matches, count, filtered, &alloc, options->squawk);
-
-        if (doFree) { sfree(matches); }; doFree = 1; matches = filtered;
-    }
     // filter all_with_pos as pos_range unreliable due do gpsOkBefore f***ery
     if (options->filter_with_pos || options->all_with_pos) {
         struct apiEntry *filtered = apiAlloc(count); if (!filtered) { return cb; }
@@ -628,6 +640,14 @@ static struct char_buffer apiReq(struct apiThread *thread, struct apiOptions *op
 
         size_t alloc = alloc_base;
         count = filterCallsignExact(matches, count, filtered, &alloc, options->callsign_exact);
+
+        if (doFree) { sfree(matches); }; doFree = 1; matches = filtered;
+    }
+    if (options->filter_squawkList) {
+        struct apiEntry *filtered = apiAlloc(count); if (!filtered) { return cb; }
+
+        size_t alloc = alloc_base;
+        count = filterSquawkList(matches, count, options->squawkList, options->squawkCount, filtered, &alloc);
 
         if (doFree) { sfree(matches); }; doFree = 1; matches = filtered;
     }
@@ -821,6 +841,13 @@ static struct char_buffer apiReq(struct apiThread *thread, struct apiOptions *op
     return cb;
 }
 
+static struct char_buffer apiReq(struct apiThread *thread, struct apiOptions *options) {
+    struct apiBuffer *buffer = apiBufferAcquire(thread->index);
+    struct char_buffer cb = apiReqBuffer(thread, options, buffer);
+    pthread_rwlock_unlock(&buffer->lock);
+    return cb;
+}
+
 static inline int apiAdd(struct apiBuffer *buffer, struct aircraft *a, int64_t now) {
     if (!(includeAircraftJson(now, a)))
         return 0;
@@ -896,13 +923,13 @@ static inline void apiGenerateJson(struct apiBuffer *buffer, int64_t now) {
         entry->nextHex = buffer->hexHash[hash];
         buffer->hexHash[hash] = entry;
 
-        if (strlen(entry->bin.registration) > 0) {
+        if (entry->bin.registration[0] != '\0') {
             hash = regHash(entry->bin.registration, buffer);
             entry->nextReg = buffer->regHash[hash];
             buffer->regHash[hash] = entry;
         }
 
-        if (strlen(entry->bin.callsign) > 0) {
+        if (entry->bin.callsign[0] != '\0') {
             hash = callsignHash(entry->bin.callsign, buffer);
             entry->nextCallsign = buffer->callsignHash[hash];
             buffer->callsignHash[hash] = entry;
@@ -935,6 +962,12 @@ static int apiUpdate() {
     // always clear and update the inactive apiBuffer
     int flip = (atomic_load(&Modes.apiFlip[0]) + 1) % 2;
     struct apiBuffer *buffer = &Modes.apiBuffer[flip];
+
+    // a reader still holds the inactive buffer: keep serving the current one for
+    // another interval rather than wait for it
+    if (pthread_rwlock_trywrlock(&buffer->lock) != 0) {
+        return 0;
+    }
 
     // reset buffer lengths
     buffer->len = 0;
@@ -1021,6 +1054,8 @@ static int apiUpdate() {
 
     buffer->timestamp = now;
 
+    pthread_rwlock_unlock(&buffer->lock);
+
     // doesn't matter which of the 2 buffers the api req will use they are both pretty current
     for (int i = 0; i < Modes.apiThreadCount; i++) {
         atomic_store(&Modes.apiFlip[i], flip);
@@ -1048,7 +1083,8 @@ static void apiCloseCon(struct apiCon *con, struct apiThread *thread) {
     }
 
     int fd = con->fd;
-    if (con->events && epoll_ctl(thread->epfd, EPOLL_CTL_DEL, fd, NULL)) {
+    // the event is gone already on a normal client disconnect, ENOENT is expected
+    if (con->events && epoll_ctl(thread->epfd, EPOLL_CTL_DEL, fd, NULL) && errno != ENOENT) {
         fprintf(stderr, "apiCloseCon: EPOLL_CTL_DEL %d: %s\n", fd, strerror(errno));
     }
     con->events = 0;
@@ -1192,25 +1228,28 @@ static int parseDoubles(char *start, char *end, double *results, int max) {
         }
         *eot = '\0';
 
-        results[count++] = strtod(sot, &endptr);
-        if (eot != endptr) {
+        if (count >= max) {
             return -1;
         }
-        if (count > max) {
+        double value = strtod(sot, &endptr);
+        if (eot != endptr || !isfinite(value)) {
             return -1;
         }
+        results[count++] = value;
     }
     return count;
 }
 
 // expects lower cased input
-static struct char_buffer parseFetch(struct apiCon *con, struct char_buffer *request, struct apiOptions *options, struct apiThread *thread) {
+static struct char_buffer parseFetch(struct apiCon *con, struct char_buffer *request, char *req_line_end,
+        struct apiOptions *options, struct apiThread *thread) {
     struct char_buffer invalid = { 0 };
 
     char *req = request->buffer;
 
     // GET URL HTTPVERSION
-    char *query = memchr(req, '?', request->len);
+    // the query belongs to the request line, don't look for it in the headers
+    char *query = memchr(req, '?', req_line_end - req);
     if (!query) {
         return invalid;
     }
@@ -1218,7 +1257,7 @@ static struct char_buffer parseFetch(struct apiCon *con, struct char_buffer *req
     query++;
 
     // find end of query
-    char *eoq = memchr(query, ' ', request->len);
+    char *eoq = memchr(query, ' ', req_line_end - query);
     if (!eoq) {
         return invalid;
     }
@@ -1256,7 +1295,9 @@ static struct char_buffer parseFetch(struct apiCon *con, struct char_buffer *req
                     return invalid;
 
                 for (int i = 0; i < 4; i++) {
-                    if (box[i] > 180 || box[i] < -180)
+                    // latitude for the first two values, longitude for the rest
+                    double limit = (i < 2) ? 90 : 180;
+                    if (box[i] > limit || box[i] < -limit)
                         return invalid;
                 }
                 if (box[0] > box[1])
@@ -1285,6 +1326,9 @@ static struct char_buffer parseFetch(struct apiCon *con, struct char_buffer *req
                 if (circle->lat > 90 || circle->lat < -90)
                     return invalid;
                 if (circle->lon > 180 || circle->lon < -180)
+                    return invalid;
+                // negative or larger than half the earth circumference
+                if (circle->radius < 0 || circle->radius > 20037500)
                     return invalid;
 
             } else if (byteMatchStrict(option, "find_hex") || byteMatchStrict(option, "hexlist")) {
@@ -1356,6 +1400,27 @@ static struct char_buffer parseFetch(struct apiCon *con, struct char_buffer *req
                     return invalid;
 
                 options->regCount = regCount;
+            } else if (byteMatchStrict(option, "find_squawk") || byteMatchStrict(option, "filter_squawk")) {
+                if (byteMatchStrict(option, "find_squawk")) {
+                    options->is_squawkList = 1;
+                } else {
+                    options->filter_squawkList = 1;
+                }
+
+                int squawkCount = 0;
+                int maxCount = API_REQ_LIST_MAX;
+                unsigned *squawkList = options->squawkList;
+
+                char *saveptr = NULL;
+                char *tok = strtok_r(value, ",", &saveptr);
+                while (tok && squawkCount < maxCount) {
+                    squawkList[squawkCount++] = strtol(tok, NULL, 16);
+                    tok = strtok_r(NULL, ",", &saveptr);
+                }
+                if (squawkCount == 0)
+                    return invalid;
+
+                options->squawkCount = squawkCount;
             } else if (byteMatchStrict(option, "find_type") || byteMatchStrict(option, "filter_type")) {
                 if (byteMatchStrict(option, "find_type")) {
                     options->is_typeList = 1;
@@ -1408,14 +1473,6 @@ static struct char_buffer parseFetch(struct apiCon *con, struct char_buffer *req
             } else if (byteMatchStrict(option, "below_alt_baro")) {
                 options->filter_alt_baro = 1;
                 options->below_alt_baro = strtol(value, NULL, 10);
-            } else if (byteMatchStrict(option, "filter_squawk")) {
-                options->filter_squawk = 1;
-                //int dec = strtol(value, NULL, 10);
-                //options->squawk = (dec / 1000) * 16*16*16 + (dec / 100 % 10) * 16*16 + (dec / 10 % 10) * 16 + (dec % 10);
-                int hex = strtol(value, NULL, 16);
-                //fprintf(stderr, "%04d %04x\n", dec, hex);
-
-                options->squawk = hex;
             } else {
                 return invalid;
             }
@@ -1460,6 +1517,7 @@ static struct char_buffer parseFetch(struct apiCon *con, struct char_buffer *req
         + options->is_callsignList
         + options->is_regList
         + options->is_typeList
+        + options->is_squawkList
         + options->all
         + options->all_with_pos;
 
@@ -1469,6 +1527,10 @@ static struct char_buffer parseFetch(struct apiCon *con, struct char_buffer *req
         } else {
             return invalid;
         }
+    }
+
+    if (options->is_squawkList && options->filter_squawkList) {
+        return invalid;
     }
 
     if (options->is_typeList && options->filter_typeList) {
@@ -1732,7 +1794,7 @@ static void apiReadRequest(struct apiCon *con, struct apiThread *thread) {
     }
 
     con->content_type = "multipart/mixed";
-    struct char_buffer reply = parseFetch(con, request, options, thread);
+    struct char_buffer reply = parseFetch(con, request, protocol, options, thread);
     if (reply.len == 0) {
         //fprintf(stderr, "parseFetch returned invalid\n");
         send400(con->fd, con->keepalive);
@@ -2072,6 +2134,14 @@ void apiBufferInit() {
     Modes.apiFlip = cmalloc(size);
     memset(Modes.apiFlip, 0x0, size);
 
+    for (int i = 0; i < 2; i++) {
+        // apiBufferAcquire() and apiUpdate() rely on the lock being valid
+        if (pthread_rwlock_init(&Modes.apiBuffer[i].lock, NULL) != 0) {
+            fprintf(stderr, "FATAL: apiBufferInit: pthread_rwlock_init failed\n");
+            exit(1);
+        }
+    }
+
     apiUpdate(); // run an initial apiUpdate
 
     Modes.apiBufferInitDone++;
@@ -2095,6 +2165,7 @@ void apiBufferCleanup() {
         sfree(Modes.apiBuffer[i].hexHash);
         sfree(Modes.apiBuffer[i].regHash);
         sfree(Modes.apiBuffer[i].callsignHash);
+        pthread_rwlock_destroy(&Modes.apiBuffer[i].lock);
     }
 
     sfree(Modes.apiThread);
@@ -2161,12 +2232,8 @@ void apiCleanup() {
     }
 }
 
-struct char_buffer apiGenerateAircraftJson(threadpool_buffer_t *pbuffer) {
+static struct char_buffer apiGenerateAircraftJsonBuffer(threadpool_buffer_t *pbuffer, struct apiBuffer *buffer) {
     struct char_buffer cb = { 0 };
-
-    int flip = atomic_load(&Modes.apiFlip[0]);
-
-    struct apiBuffer *buffer = &Modes.apiBuffer[flip];
 
     ssize_t alloc = buffer->jsonLen + 8 * 1024;
 
@@ -2202,14 +2269,17 @@ struct char_buffer apiGenerateAircraftJson(threadpool_buffer_t *pbuffer) {
     return cb;
 }
 
-struct char_buffer apiGenerateGlobeJson(int globe_index, threadpool_buffer_t *pbuffer) {
+struct char_buffer apiGenerateAircraftJson(threadpool_buffer_t *pbuffer) {
+    struct apiBuffer *buffer = apiBufferAcquire(0);
+    struct char_buffer cb = apiGenerateAircraftJsonBuffer(pbuffer, buffer);
+    pthread_rwlock_unlock(&buffer->lock);
+    return cb;
+}
+
+static struct char_buffer apiGenerateGlobeJsonBuffer(int globe_index, threadpool_buffer_t *pbuffer, struct apiBuffer *buffer) {
     assert (globe_index <= GLOBE_MAX_INDEX);
 
     struct char_buffer cb = { 0 };
-
-    int flip = atomic_load(&Modes.apiFlip[0]);
-
-    struct apiBuffer *buffer = &Modes.apiBuffer[flip];
 
     ssize_t alloc = 16 * 1024 + buffer->jsonLen;
 
@@ -2283,5 +2353,12 @@ struct char_buffer apiGenerateGlobeJson(int globe_index, threadpool_buffer_t *pb
 
     cb.len = p - buf;
     cb.buffer = buf;
+    return cb;
+}
+
+struct char_buffer apiGenerateGlobeJson(int globe_index, threadpool_buffer_t *pbuffer) {
+    struct apiBuffer *buffer = apiBufferAcquire(0);
+    struct char_buffer cb = apiGenerateGlobeJsonBuffer(globe_index, pbuffer, buffer);
+    pthread_rwlock_unlock(&buffer->lock);
     return cb;
 }

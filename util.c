@@ -271,6 +271,7 @@ void threadCreate(threadT *thread, const pthread_attr_t *attr, void *(*start_rou
         fprintf(stderr, "<3>FATAL: threadCreate() pthread_create() failed: %s\n", strerror(res));
         setExit(2);
     }
+    thread->created = 1;
     thread->joined = 0;
     thread->joinFailed = 0;
 }
@@ -302,8 +303,9 @@ void threadTimedWait(threadT *thread, struct timespec *ts, int64_t increment) {
 }
 
 void threadSignalJoin(threadT *thread) {
-    if (thread->joined)
+    if (thread->joined || !thread->created) {
         return;
+    }
     int err = 0;
     #ifdef __APPLE__
     pthread_join(thread->pthread, NULL);
@@ -611,6 +613,9 @@ double greatcircle(double lat0, double lon0, double lat1, double lon1, int appro
 
     double dlat = fabs(lat1 - lat0);
     double dlon = fabs(lon1 - lon0);
+    // the shortest longitude difference may cross the antimeridian
+    if (dlon > M_PI)
+        dlon = 2 * M_PI - dlon;
 
     double hav = 0;
     if (CHECK_APPROXIMATIONS) {
@@ -1130,9 +1135,20 @@ void dump_beast_check(int64_t now) {
     char tstring[100];
     strftime (tstring, 100, "%H%M%S", &utc);
 
-
     char pathbuf[PATH_MAX];
-    snprintf(pathbuf, PATH_MAX, "%s/%sZ.zst", Modes.dump_beast_dir, tstring);
+
+    if (Modes.beast_dated_dirs) {
+        char datestring[20];
+        strftime(datestring, sizeof(datestring), "%Y-%m-%d", &utc);
+
+        char dirpath[PATH_MAX];
+        snprintf(dirpath, PATH_MAX, "%s/%s", Modes.dump_beast_dir, datestring);
+        mkdir(dirpath, 0755); // creates dated subdir; EEXIST is fine
+
+        snprintf(pathbuf, PATH_MAX, "%s/%sZ.zst", dirpath, tstring);
+    } else {
+        snprintf(pathbuf, PATH_MAX, "%s/%sZ.zst", Modes.dump_beast_dir, tstring);
+    }
 
     // unless we just restarted, delete the file
     if (!startup) {

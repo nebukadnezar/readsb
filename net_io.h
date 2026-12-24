@@ -44,7 +44,8 @@ typedef enum
     READ_MODE_BEAST_COMMAND,
     READ_MODE_ASCII,
     READ_MODE_ASTERIX,
-    READ_MODE_PLANEFINDER
+    READ_MODE_PLANEFINDER,
+    READ_MODE_KINETIC_COMMAND
 } read_mode_t;
 
 typedef struct {
@@ -109,6 +110,7 @@ struct client
     int8_t pingEnabled;
     int8_t modeac_requested; // 1 if this Beast output connection has asked for A/C
     int8_t receiverIdLocked; // receiverId has been transmitted by other side.
+    int8_t kineticLoggedIn; // 1 once this client completed the Kinetic login handshake
     int8_t unreasonable_messagerate;
     int8_t dropHalfDrop;
     int64_t dropHalfUntil;
@@ -118,6 +120,7 @@ struct client
     uint32_t ping; // only 24 bit are ever sent
     uint32_t pong; // only 24 bit are ever sent
     int64_t recentMessages;
+    int64_t recentPositions;
     int64_t recentMessagesReset;
     int64_t unreasonableRateReset;
     int64_t pingReceived;
@@ -130,6 +133,8 @@ struct client
     int64_t last_send;
     int64_t last_read;  // This is used on write-only clients to help check for dead connections
     int64_t last_read_flush;
+    int64_t orphaned_bytes_ts;
+    int orphaned_bytes;
     int64_t connectedSince;
     uint64_t messageCounter; // counter for incoming data
     uint64_t positionCounter; // counter for incoming data
@@ -255,6 +260,7 @@ void modesQueueOutput (struct modesMessage *mm);
 void jsonPositionOutput(struct modesMessage *mm, struct aircraft *a);
 void modesNetPeriodicWork (void);
 void cleanupNetwork(void);
+void netFreeClientsReceivers(int64_t interval);
 
 void writeJsonToNet(struct net_writer *writer, struct char_buffer cb);
 

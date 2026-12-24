@@ -62,9 +62,9 @@ uint32_t modeAC_age[4096];
 
 static void showPositionDebug(struct aircraft *a, struct modesMessage *mm, int64_t now, double bad_lat, double bad_lon);
 static void position_bad(struct modesMessage *mm, struct aircraft *a);
-static void calc_wind(struct aircraft *a, int64_t now);
+static void calc_wind(struct aircraft *a, struct modesMessage *mm, int64_t now);
 static void calc_temp(struct aircraft *a, int64_t now);
-static inline int declination(struct aircraft *a, double *dec, int64_t now);
+static inline int updateDeclination(struct aircraft *a, int64_t now);
 static const char *source_string(datasource_t source);
 static void incrementReliable(struct aircraft *a, struct modesMessage *mm, int64_t now, int odd);
 
@@ -367,6 +367,7 @@ static int cpr_duplicate_check(int64_t now, struct aircraft *a, struct modesMess
 
     struct cpr_cache *cpr;
     uint32_t inCache = 0;
+    uint32_t fastId = 0;
     uint32_t cpr_lat = mm->cpr_lat;
     uint32_t cpr_lon = mm->cpr_lon;
     uint64_t receiverId = mm->receiverId;
@@ -382,6 +383,21 @@ static int cpr_duplicate_check(int64_t now, struct aircraft *a, struct modesMess
            ) {
             inCache += 1;
         }
+        if (
+                cpr->receiverId == receiverId
+                && now - cpr->ts < 200
+           ) {
+            fastId += 1;
+        }
+    }
+    if (fastId && Modes.netIngest && mm->client && mm->addrtype == ADDR_ADSB_ICAO_NT && mm->timestamp != MAGIC_UAT_TIMESTAMP) {
+        struct client *c = mm->client;
+        inCache = 1;
+        char uuid[64]; // needs 36 chars and null byte
+        sprint_uuid(c->receiverId, c->receiverId2, uuid);
+        fprintf(stderr, "GARBAGE due to fast CPR repitition hex: %06x uuid: %s proxy_string: %s\n", a->addr, uuid, c->proxy_string);
+        c->unreasonableRateReset = now + 5 * SECONDS;
+        c->unreasonable_messagerate = 1;
     }
     if (inCache > 0) {
         mm->duplicate = 1;
@@ -595,11 +611,12 @@ static int speed_check(struct aircraft *a, datasource_t source, double lat, doub
             track_diff = fabs(norm_diff(track - calc_track, 180));
         }
     }
-
-    if (track_diff > 70.0f && speed > 10) {
-        mm->trackUnreliable = +1;
-    } else if (track_diff > -1) {
-        mm->trackUnreliable = -1;
+    if (track_diff > -1) {
+        if (track_diff > 70.0f && speed > 10) {
+            mm->trackUnreliable = +1;
+        } else {
+            mm->trackUnreliable = -1;
+        }
     }
 
     if (!posReliable(a)) {
@@ -613,7 +630,7 @@ static int speed_check(struct aircraft *a, datasource_t source, double lat, doub
 
     if (speed > 10 && track_diff > -1 && a->trackUnreliable < 8) {
         track_bonus = speed * (90.0f - track_diff) / 90.0f;
-        track_bonus *= (surface ? 0.9f : 1.0f) * (1.0f - track_age / track_max_age);
+        track_bonus *= (surface ? 0.9f : 1.0f) * (1.0f - (float) track_age / track_max_age);
         if (a->gs < 10) {
             // don't allow negative "bonus" below 10 knots speed
             track_bonus = fmaxf(0.0f, track_bonus);
@@ -686,7 +703,7 @@ static int speed_check(struct aircraft *a, datasource_t source, double lat, doub
         }
     }
 
-    if (!Modes.userLocationRef && !override && mm->source == SOURCE_ADSB) {
+    if (!Modes.userLocationRef && !override && (mm->source == SOURCE_ADSB || mm->source == SOURCE_NT)) {
         if (!receiverRangeExceeded && !inrange
                 && (distance - range > 800 || backInTimeSeconds > 3) && track_diff > 45
                 && a->pos_reliable_odd >= Modes.position_persistence * 3 / 4
@@ -2100,6 +2117,20 @@ struct aircraft *trackUpdateFromMessage(struct modesMessage *mm) {
         calculateMessageRateGlobal(now);
     }
 
+    if (mm->client) {
+        if (!mm->garbage) {
+            mm->client->messageCounter++;
+        }
+        mm->client->recentMessages++;
+        if (mm->cpr_valid) {
+            mm->client->recentPositions++;
+        }
+        if (mm->client->unreasonable_messagerate) {
+            res = NULL;
+            goto exit;
+        }
+    }
+
     if (0) {
         static int64_t lastPrint;
         static int msgAcc;
@@ -2234,13 +2265,6 @@ struct aircraft *trackUpdateFromMessage(struct modesMessage *mm) {
         a->messages = UINT16_MAX;
 
     a->messages++;
-
-    if (mm->client) {
-        if (!mm->garbage) {
-            mm->client->messageCounter++;
-        }
-        mm->client->recentMessages++;
-    }
 
     // update addrtype
     float newType = mm->addrtype == ADDR_MODE_S ? 4.5 : mm->addrtype;
@@ -2413,6 +2437,9 @@ struct aircraft *trackUpdateFromMessage(struct modesMessage *mm) {
         a->geom_delta = mm->geom_delta;
     }
 
+    if (0 && mm->wind_valid) {
+        fprintf(stderr, "mm->wind_valid %06x ws %3.0f wd %3.0f\n", a->addr, mm->wind_speed, mm->wind_direction);
+    }
     if (mm->heading_valid) {
         heading_type_t htype = mm->heading_type;
         if (htype == HEADING_MAGNETIC_OR_TRUE) {
@@ -2423,23 +2450,25 @@ struct aircraft *trackUpdateFromMessage(struct modesMessage *mm) {
 
         if (htype == HEADING_GROUND_TRACK && accept_data(&a->track_valid, mm->source, mm, a, REDUCE_OFTEN)) {
             a->track = mm->heading;
+            calc_wind(a, mm, now);
         } else if (htype == HEADING_MAGNETIC) {
-            double dec;
-            int err = declination(a, &dec, now);
             if (accept_data(&a->mag_heading_valid, mm->source, mm, a, REDUCE_OFTEN)) {
                 a->mag_heading = mm->heading;
 
+                int err = updateDeclination(a, now);
+
                 // don't accept more than 45 degree crab when deriving the true heading
                 if (
-                        (!trackDataValid(&a->track_valid) || fabs(norm_diff(mm->heading + dec - a->track, 180)) < 45)
+                        (!trackDataValid(&a->track_valid) || fabs(norm_diff(mm->heading + a->magneticDeclination - a->track, 180)) < 45)
                         && !err && accept_data(&a->true_heading_valid, SOURCE_INDIRECT, mm, a, REDUCE_OFTEN)
                    ) {
-                    a->true_heading = norm_angle(mm->heading + dec, 180);
-                    calc_wind(a, now);
+                    a->true_heading = norm_angle(mm->heading + a->magneticDeclination, 180);
+                    calc_wind(a, mm, now);
                 }
             }
         } else if (htype == HEADING_TRUE && accept_data(&a->true_heading_valid, mm->source, mm, a, REDUCE_OFTEN)) {
             a->true_heading = mm->heading;
+            calc_wind(a, mm, now);
         }
     }
 
@@ -2463,11 +2492,11 @@ struct aircraft *trackUpdateFromMessage(struct modesMessage *mm) {
     }
 
     if (mm->tas_valid
-            && !(trackDataValid(&a->ias_valid) && mm->tas < a->ias)
+            && !(trackDataValid(&a->ias_valid) && (float) mm->tas < 0.7 * a->ias)
             && accept_data(&a->tas_valid, mm->source, mm, a, REDUCE_OFTEN)) {
         a->tas = mm->tas;
         calc_temp(a, now);
-        calc_wind(a, now);
+        calc_wind(a, mm, now);
     }
 
     if (mm->mach_valid && accept_data(&a->mach_valid, mm->source, mm, a, REDUCE_OFTEN)) {
@@ -2561,8 +2590,8 @@ struct aircraft *trackUpdateFromMessage(struct modesMessage *mm) {
     }
 
     if (mm->wind_valid) {
-        a->wind_speed = a->wind_speed;
-        a->wind_direction = a->wind_direction;
+        a->wind_speed = mm->wind_speed;
+        a->wind_direction = mm->wind_direction;
         a->wind_updated = now;
         a->wind_altitude = a->baro_alt;
     }
@@ -2639,10 +2668,6 @@ struct aircraft *trackUpdateFromMessage(struct modesMessage *mm) {
             // getbit checks for ARA/RAT/MTE, at least one must be set
             logACASInfoShort(mm->addr, bytes, a, mm, mm->sysTimestamp);
         }
-    }
-
-    if (mm->accuracy.sda_valid && accept_data(&a->sda_valid, mm->source, mm, a, REDUCE_RARE)) {
-        a->sda = mm->accuracy.sda;
     }
 
     if (mm->accuracy.nic_a_valid && accept_data(&a->nic_a_valid, mm->source, mm, a, REDUCE_RARE)) {
@@ -2776,7 +2801,7 @@ struct aircraft *trackUpdateFromMessage(struct modesMessage *mm) {
             // avoid using already received positions for JAERO input
         } else if (mm->receiver_distance > Modes.maxRange && mm->source != SOURCE_JAERO) {
             // ignore positions out of receiver range unless it's jaero
-        } else if (mm->source == SOURCE_MLAT && mm->mlatEPU > 2 * a->mlatEPU
+        } else if (mm->source == SOURCE_MLAT && a->mlatEPU > 0 && mm->mlatEPU > 2 * a->mlatEPU
                 && imin((int)(3000.0f * logf((float)mm->mlatEPU / (float)a->mlatEPU)), TRACE_STALE * 3 / 4) > (int64_t) trackDataAge(mm->sysTimestamp, &a->pos_reliable_valid)
                 ) {
             // don't use less accurate MLAT positions unless some time has elapsed
@@ -2924,6 +2949,15 @@ struct aircraft *trackUpdateFromMessage(struct modesMessage *mm) {
         }
     }
 
+    if (Modes.net_output_json_wind_triggered) {
+        // bit hacky, needs to be after all the other stuff that sets jsonPositionOutputEmit
+        if (mm->wind_valid && trackDataAge(now, &a->position_valid) < TRACK_WT_TIMEOUT) {
+            mm->jsonPositionOutputEmit = 1;
+        } else {
+            mm->jsonPositionOutputEmit = 0;
+        }
+    }
+
     if (0 && a->addr == Modes.cpr_focus && mm->cpr_valid) {
         displayModesMessage(mm);
     }
@@ -3012,7 +3046,7 @@ exit:
             || (Modes.debug_7700 && ac && ac->squawk == 0x7700 && trackDataValid(&ac->squawk_valid))
        ) {
         // filter messages with unwanted DF types (sbs_in are unknown DF type, filter them all, this is arbitrary but no one cares anyway)
-        if (!(Modes.filterDF && (mm->sbs_in || !(Modes.filterDFbitset & (1 << mm->msgtype))))) {
+        if (!filteredByDF(mm)) {
             displayModesMessage(mm);
         }
     }
@@ -3428,28 +3462,46 @@ static void adjustExpire(struct aircraft *a, int64_t timeout) {
 }
 */
 
-static void calc_wind(struct aircraft *a, int64_t now) {
-    uint32_t focus = 0xc0ffeeba;
-
-    if (a->addr == focus)
-        fprintf(stderr, "%"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64"\n", trackDataAge(now, &a->tas_valid), trackDataAge(now, &a->true_heading_valid),
-                trackDataAge(now, &a->gs_valid), trackDataAge(now, &a->track_valid));
-
-    if (!trackDataValid(&a->position_valid) || a->airground == AG_GROUND)
+static void calc_wind(struct aircraft *a, struct modesMessage *mm, int64_t now) {
+    if (a->airground == AG_GROUND)
         return;
-
-    if (now < a->wind_updated + 1 * SECONDS) {
-        // don't do wind calculation more often than necessary, precision isn't THAT good anyhow
-        return;
-    }
 
     if (trackDataAge(now, &a->tas_valid) > TRACK_WT_TIMEOUT
             || trackDataAge(now, &a->gs_valid) > TRACK_WT_TIMEOUT
-            || trackDataAge(now, &a->track_valid) > TRACK_WT_TIMEOUT / 2
             || trackDataAge(now, &a->true_heading_valid) > TRACK_WT_TIMEOUT / 2
+            || trackDataAge(now, &a->track_valid) > TRACK_WT_TIMEOUT / 2
        ) {
         return;
     }
+
+    // wind data calculated when the aircraft turning is often bad
+    // don't attempt to calculate when it is known that the aircraft is in a turn
+    if (trackDataValid(&a->roll_valid) && fabs(a->roll) > 10.0f) {
+        return;
+    }
+    if (trackDataValid(&a->track_rate_valid) && fabs(a->track_rate) > 0.5f) {
+        return;
+    }
+
+    int discard = 0;
+    if (now < a->wind_updated + 700) {
+        // don't do wind calculation more often than necessary, precision isn't THAT good anyhow
+        discard = 1;
+    }
+
+    uint32_t focus = 0x0;
+    if (focus && a->addr == focus) {
+        fprintTime(stderr, now);
+        fprintf(stderr, "  %4"PRIu64" %4"PRIu64" %4"PRIu64" %4"PRIu64" %d\n",
+                trackDataAge(now, &a->tas_valid), trackDataAge(now, &a->gs_valid),
+                trackDataAge(now, &a->true_heading_valid), trackDataAge(now, &a->track_valid),
+                discard);
+    }
+
+    if (discard) {
+        return;
+    }
+
 
     // don't use this code for now
     /*
@@ -3485,10 +3537,10 @@ static void calc_wind(struct aircraft *a, int64_t now) {
         // Filter out wildly unrealistic wind speeds
         return;
     }
-    a->wind_speed = ws;
-    a->wind_direction = wd;
-    a->wind_updated = now;
-    a->wind_altitude = a->baro_alt;
+
+    mm->wind_speed = ws;
+    mm->wind_direction = wd;
+    mm->wind_valid = 1;
 }
 static void calc_temp(struct aircraft *a, int64_t now) {
     if (a->airground == AG_GROUND)
@@ -3503,17 +3555,29 @@ static void calc_temp(struct aircraft *a, int64_t now) {
     double oat = (fraction * fraction * 288.15) - 273.15;
     double tat = -273.15 + ((oat + 273.15) * (1 + 0.2 * a->mach * a->mach));
 
+    if (oat < -100 || oat > 60) {
+        // Filter out wildly unrealistic temperatures (TAS / Mach pair from
+        // different registers or a misclassified BDS 6,0), same as calc_wind
+        return;
+    }
+
     a->oat = oat;
     a->tat = tat;
     a->oat_updated = now;
+    a->tat_updated = now;
 }
 
-static inline int declination(struct aircraft *a, double *dec, int64_t now) {
+static inline int updateDeclination(struct aircraft *a, int64_t now) {
+    double decStorage = 0;
+    double *dec = &decStorage;
     // only update delination every 30 seconds (per plane)
     // it doesn't change that much assuming the plane doesn't move huge distances in that time
     if (now < a->updatedDeclination + 5 * SECONDS) {
-        *dec = a->magneticDeclination;
         return 0;
+    }
+
+    if (!trackDataValid(&a->baro_alt_valid) || !trackDataValid(&a->position_valid)) {
+        return 1;
     }
 
     double year;
@@ -3657,6 +3721,7 @@ void to_state_all(struct aircraft *a, struct state_all *new, int64_t now) {
         new->wind_speed = (int) nearbyint(a->wind_speed);
         new->wind_valid = 1;
     }
+    // this is a bit hacky: require both oat and tat to set temp_valid
     if (now < a->oat_updated + TRACK_EXPIRE) {
         new->oat = (int) nearbyint(a->oat);
         if (now < a->tat_updated + TRACK_EXPIRE) {
@@ -3767,6 +3832,7 @@ void from_state_all(struct state_all *in, struct state *in2, struct aircraft *a 
         a->oat = in->oat;
         a->tat = in->tat;
         a->oat_updated = ts - 5000;
+        a->tat_updated = ts - 5000;
     }
 
     if (in->adsb_version == 15)
@@ -3886,6 +3952,8 @@ static const char *source_string(datasource_t source) {
             return "TISB    ";
         case SOURCE_ADSR:
             return "ADSR    ";
+        case SOURCE_NT:
+            return "ADSB NT ";
         case SOURCE_ADSB:
             return "ADSB    ";
         case SOURCE_PRIO:

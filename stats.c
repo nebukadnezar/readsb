@@ -227,7 +227,8 @@ static void display_range_histogram(struct stats *st) {
     }
 
     for (i = 0; i < RANGE_BUCKET_COUNT; ++i) {
-        heights[i] = st->range_histogram[i] * 20.0 * NPIXELS / peak;
+        // no samples at all: keep the histogram empty instead of 0/0 -> NaN
+        heights[i] = (peak == 0) ? 0 : (int) (st->range_histogram[i] * 20.0 * NPIXELS / peak);
         if (st->range_histogram[i] > 0 && heights[i] == 0)
             heights[i] = 1;
     }
@@ -709,6 +710,10 @@ struct char_buffer generateStatsJson(int64_t now) {
     if (!Modes.net_only) {
         p = safe_snprintf(p, end, ", \"gain_db\" : %.1f", Modes.gain / 10.0);
         p = safe_snprintf(p, end, ", \"estimated_ppm\" : %.1f", Modes.estimated_ppm);
+    }
+
+    if (Modes.bad_tuner) {
+        p = safe_snprintf(p, end, ", \"bad_tuner\" : true");
     }
 
     p = appendTypeCounts(p, end);

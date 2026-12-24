@@ -164,6 +164,7 @@ static void configSetDefaults(void) {
     Modes.net_input_beast_ports = strdup("0");
     Modes.net_input_planefinder_ports = strdup("0");
     Modes.net_output_beast_ports = strdup("0");
+    Modes.net_output_kinetic_ports = strdup("0");
     Modes.net_output_beast_reduce_ports = strdup("0");
     Modes.net_output_beast_reduce_interval = 250;
     Modes.beast_reduce_filter_altitude = -1;
@@ -189,6 +190,7 @@ static void configSetDefaults(void) {
     Modes.netReceiverId = 0;
     Modes.netIngest = 0;
     Modes.ingestLimitRate = 5420;
+    Modes.ingestLimitPositionRate = 300;
     Modes.json_trace_interval = 20 * 1000;
     Modes.traceLastMax = 96;
     Modes.beforeLandHighRes = 128;
@@ -298,7 +300,12 @@ static void modesInit(void) {
     }
 
     if (Modes.thp) {
-        Modes.aircraft = cmMmap(Modes.acBuckets * sizeof(struct aircraft *));
+        size_t size = 0;
+        while (size < Modes.acBuckets * sizeof(struct aircraft *)) {
+            size += 2 * 1024 * 1024;
+        }
+        // allocate multiple of 2 MB so transparent hugepages work
+        Modes.aircraft = cmMmap(size, CM_HUGEPAGE);
         memset(Modes.aircraft, 0x0, Modes.acBuckets * sizeof(struct aircraft *));
     } else {
         Modes.aircraft = cmCalloc(Modes.acBuckets * sizeof(struct aircraft *));
@@ -519,6 +526,19 @@ void priorityTasksRun() {
         statsUpdate(now); // needs to happen under lock
     }
 
+
+    if (Modes.net) {
+        static int64_t next_free_clients;
+        int64_t free_client_interval = 1 * SECONDS;
+        if (now > next_free_clients) {
+            next_free_clients = now + free_client_interval;
+
+            // this can't happen at the same time as generateClientsJson and generateReceiversJson
+            // thus it has been moved to this section where all other threads are locked
+            netFreeClientsReceivers(free_client_interval);
+        }
+    }
+
     int64_t elapsed2 = lapWatch(&watch);
 
     Modes.currentTask = "unlocking";
@@ -578,6 +598,10 @@ static void *readerEntryPoint(void *arg) {
         setExit(2); // unexpected exit
         log_with_timestamp("sdrOpen() failed, exiting!");
         return NULL;
+    }
+
+    if (Modes.bad_tuner && Modes.json_dir) {
+        free(writeJsonToFile(Modes.json_dir, "receiver.json", generateReceiverJson()).buffer);
     }
 
     setPriorityPthread();
@@ -909,8 +933,8 @@ static void gainStatistics(struct mag_buf *buf) {
         sdrSetGain(reason);
         broadcastGain();  // Send new gain to beast clients
         if (Modes.gain == MODES_RTL_AGC) {
-            // switching to AGC is only done every 5 minutes to avoid oscillations due to the large step
-            nextRaiseAgc = buf->sysTimestamp + 5 * MINUTES;
+            // switching to AGC is only done every 30 seconds to avoid oscillations due to the large step
+            nextRaiseAgc = buf->sysTimestamp + 30 * SECONDS;
         }
         if (0) {
             fprintf(stderr, "%s noiseLow: %5.2f %%  noiseHigh: %5.2f %%  loudEvents: %4lld\n", reason, noiseLowPercent, noiseHighPercent, (long long) loudEvents);
@@ -1464,6 +1488,9 @@ static void cleanup_and_exit(int code) {
     sfree(Modes.net_input_beast_ports);
     sfree(Modes.net_input_planefinder_ports);
     sfree(Modes.net_output_beast_ports);
+    sfree(Modes.net_output_kinetic_ports);
+    sfree(Modes.net_kinetic_filter_category);
+    sfree(Modes.net_kinetic_filter_hexcode);
     sfree(Modes.net_output_beast_reduce_ports);
     sfree(Modes.net_output_vrs_ports);
     sfree(Modes.net_input_raw_ports);
@@ -1479,7 +1506,6 @@ static void cleanup_and_exit(int code) {
     sfree(Modes.net_output_asterix_ports);
     sfree(Modes.garbage_ports);
     sfree(Modes.beast_serial);
-    sfree(Modes.uuidFile);
     sfree(Modes.dbIndex);
     sfree(Modes.dbRaw.buffer);
     sfree(Modes.db);
@@ -1677,12 +1703,12 @@ static void parseGainOpt(char *arg) {
         if (token[2]) {
             Modes.noiseLowThreshold = atoi(token[2]);
         } else {
-            Modes.noiseLowThreshold = 27;
+            Modes.noiseLowThreshold = 34;
         }
         if (token[3]) {
             Modes.noiseHighThreshold = atoi(token[3]);
         } else {
-            Modes.noiseHighThreshold = 31;
+            Modes.noiseHighThreshold = 36;
         }
         if (token[4]) {
             Modes.loudThreshold = atoi(token[4]);
@@ -1904,7 +1930,9 @@ static error_t parse_opt(int key, char *arg, struct argp_state *state) {
             int count = parseLongs(arg, dfs, dfs_size);
             for (int i = 0; i < count; i++)
             {
-                Modes.filterDFbitset |= (1 << dfs[i]);
+                // DF is a 5 bit field, anything else is not a valid filter value
+                if (dfs[i] >= 0 && dfs[i] < 32)
+                    Modes.filterDFbitset |= (1u << dfs[i]);
             }
             fprintf(stderr, "filter-DF: %s\n", arg);
 #undef dfs_size
@@ -2152,6 +2180,21 @@ static error_t parse_opt(int key, char *arg, struct argp_state *state) {
             sfree(Modes.net_output_beast_ports);
             Modes.net_output_beast_ports = strdup(arg);
             break;
+        case OptNetKineticPorts:
+            sfree(Modes.net_output_kinetic_ports);
+            Modes.net_output_kinetic_ports = strdup(arg);
+            break;
+        case OptNetKineticForwardMlat:
+            Modes.forward_mlat_kinetic = 1;
+            break;
+        case OptNetKineticFilterCategory:
+            sfree(Modes.net_kinetic_filter_category);
+            Modes.net_kinetic_filter_category = strdup(arg);
+            break;
+        case OptNetKineticFilterHexcode:
+            sfree(Modes.net_kinetic_filter_hexcode);
+            Modes.net_kinetic_filter_hexcode = strdup(arg);
+            break;
         case OptNetBiPorts:
             sfree(Modes.net_input_beast_ports);
             Modes.net_input_beast_ports = strdup(arg);
@@ -2200,6 +2243,9 @@ static error_t parse_opt(int key, char *arg, struct argp_state *state) {
             break;
         case OptNetJsonPortNoPos:
             Modes.net_output_json_include_nopos = 1;
+            break;
+        case OptNetJsonPortWindTriggered:
+            Modes.net_output_json_wind_triggered = 1;
             break;
         case OptNetJsonPortInterval:
             Modes.net_output_json_interval = (int64_t)(atof(arg) * SECONDS);
@@ -2270,8 +2316,24 @@ static error_t parse_opt(int key, char *arg, struct argp_state *state) {
             Modes.netIngest = 1;
             break;
         case OptUuidFile:
-            sfree(Modes.uuidFile);
-            Modes.uuidFile = strdup(arg);
+            {
+                // COMPAT note: do not error exit no matter the file validity
+                int fd = open(arg, O_RDONLY);
+                if (fd == -1) {
+                    fprintf(stderr, "ERRROR: --uuid-file could not be opened! (%s)", strerror(errno));
+                } else {
+                    int res = read(fd, Modes.uuid, sizeof(Modes.uuid));
+                    if (res == -1) {
+                        fprintf(stderr, "ERRROR: --uuid-file could not be read! (%s)", strerror(errno));
+                    }
+                    close(fd);
+                }
+                Modes.uuid[sizeof(Modes.uuid) - 1] = '\0';
+            }
+            break;
+        case OptUuid:
+            snprintf(Modes.uuid, sizeof(Modes.uuid), "%s", arg);
+            Modes.uuid[sizeof(Modes.uuid) - 1] = '\0';
             break;
         case OptNetConnector:
             if (make_net_connector(arg)) {
@@ -2349,6 +2411,16 @@ static error_t parse_opt(int key, char *arg, struct argp_state *state) {
                 if (strcasecmp(token[0], "ifile_no_synthetic") == 0) {
                     Modes.ifile_no_synthetic = 1;
                 }
+                if (strcasecmp(token[0], "sbs_extra_fields") == 0) {
+                    Modes.sbs_extra_fields = 1;
+                }
+                if (strcasecmp(token[0], "json_age_fields") == 0) {
+                    // --devel=json_age_fields: add various data ages (might add more)
+                    Modes.json_age_fields = 1;
+                }
+                if (strcasecmp(token[0], "beast_dated_dirs") == 0) {
+                    Modes.beast_dated_dirs = 1;
+                }
                 if (strcasecmp(token[0], "accept_synthetic") == 0) {
                     Modes.dump_accept_synthetic_now = 1;
                 }
@@ -2398,6 +2470,9 @@ static error_t parse_opt(int key, char *arg, struct argp_state *state) {
                 }
                 if (strcasecmp(token[0], "ingestLimitRate") == 0 && token[1]) {
                     Modes.ingestLimitRate = atoi(token[1]);
+                }
+                if (strcasecmp(token[0], "ingestLimitPositionRate") == 0 && token[1]) {
+                    Modes.ingestLimitPositionRate = atoi(token[1]);
                 }
                 if (strcasecmp(token[0], "sbs_override_squawk") == 0 && token[1]) {
                     Modes.sbsOverrideSquawk = atoi(token[1]);
@@ -2841,6 +2916,10 @@ static void configAfterParse() {
         fprintf(stderr, "automatically clamping --net-buffer to 7 which is %d bytes\n", MODES_NET_SNDBUF_SIZE << MODES_NET_SNDBUF_MAX);
         Modes.net_sndbuf_size = MODES_NET_SNDBUF_MAX;
     }
+    if (Modes.net_sndbuf_size < 0) {
+        fprintf(stderr, "automatically clamping --net-buffer to 0 which is %d bytes\n", MODES_NET_SNDBUF_SIZE);
+        Modes.net_sndbuf_size = 0;
+    }
 
     Modes.netBufSize = MODES_NET_SNDBUF_SIZE << Modes.net_sndbuf_size;
 
@@ -3189,6 +3268,12 @@ static void _sigaction_range(struct sigaction *sa, int first, int last) {
         if (sig == SIGKILL || sig == SIGSTOP) {
             continue;
         }
+        // Ignoring a fault makes the faulting instruction repeat forever, and abort() /
+        // assert() must end the process: keep the default (or a sanitizer's) handler.
+        if (sig == SIGSEGV || sig == SIGBUS || sig == SIGFPE || sig == SIGILL
+                || sig == SIGABRT || sig == SIGTRAP || sig == SIGSYS) {
+            continue;
+        }
         if (sigaction(sig, sa, NULL)) {
             fprintf(stderr, "sigaction(%s[%i]) failed: %s\n", strsignal(sig), sig, strerror(errno));
         }
@@ -3374,12 +3459,12 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (Modes.json_globe_index && !Modes.omitGlobeFiles) {
-        threadCreate(&Threads.globeBin, NULL, globeBinEntryPoint, NULL);
-    }
-
     if (Modes.json_dir) {
         threadCreate(&Threads.json, NULL, jsonEntryPoint, NULL);
+
+        if (Modes.json_globe_index && !Modes.omitGlobeFiles) {
+            threadCreate(&Threads.globeBin, NULL, globeBinEntryPoint, NULL);
+        }
 
         if (Modes.json_globe_index && !Modes.omitGlobeFiles && !Modes.tar1090_no_globe) {
             // globe_xxxx.json
@@ -3485,20 +3570,14 @@ int main(int argc, char **argv) {
 
     threadSignalJoin(&Threads.misc);
 
-    if (Modes.sdr_type != SDR_NONE) {
-        threadSignalJoin(&Threads.reader);
-    }
+    threadSignalJoin(&Threads.reader);
 
     threadSignalJoin(&Threads.upkeep);
 
-    if (Modes.json_dir) {
-        threadSignalJoin(&Threads.json);
+    threadSignalJoin(&Threads.json);
 
-        if (Modes.json_globe_index) {
-            threadSignalJoin(&Threads.globeJson);
-            threadSignalJoin(&Threads.globeBin);
-        }
-    }
+    threadSignalJoin(&Threads.globeJson);
+    threadSignalJoin(&Threads.globeBin);
 
     // after miscThread for the moment
     if (Modes.api) {

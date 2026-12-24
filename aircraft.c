@@ -38,7 +38,7 @@ static struct aircraft *allocAircraft() {
     if (!Modes.aircraftBack) {
         Modes.aircraft_data_size += aircraftBackAlloc;
         if (Modes.thp) {
-            Modes.aircraftBack = cmMmap(aircraftBackAlloc);
+            Modes.aircraftBack = cmMmap(aircraftBackAlloc, CM_HUGEPAGE);
         } else {
             Modes.aircraftBack = cmalloc(aircraftBackAlloc);
         }
@@ -50,7 +50,7 @@ static struct aircraft *allocAircraft() {
         struct aircraftBack *prev = Modes.aircraftBack;
         Modes.aircraft_data_size += aircraftBackAlloc;
         if (Modes.thp) {
-            Modes.aircraftBack = cmMmap(aircraftBackAlloc);
+            Modes.aircraftBack = cmMmap(aircraftBackAlloc, CM_HUGEPAGE);
         } else {
             Modes.aircraftBack = cmalloc(aircraftBackAlloc);
         }
@@ -734,8 +734,11 @@ int dbUpdate(int64_t now) {
 
     return 1;
 DBU0:
+    // gzclose() also closes fd, which gzdopen() took over
     if (gzfp)
         gzclose(gzfp);
+    else
+        close(fd);
     free(cb.buffer);
     free(Modes.db2);
     free(Modes.db2Index);
@@ -743,7 +746,6 @@ DBU0:
     Modes.db2Index = NULL;
     Modes.db2Raw.buffer = NULL;
     Modes.db2Raw.len = 0;
-    close(fd);
     return 1;
 }
 

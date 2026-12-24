@@ -41,17 +41,17 @@ struct apiOptions {
     int is_callsignList;
     int is_regList;
     int is_typeList;
+    int is_squawkList;
     int include_no_position;
     int filter_typeList;
+    int filter_squawkList;
     int closest;
     int all;
     int all_with_pos;
     int jamesv2;
-    int filter_squawk;
     int binCraft;
     int zstd;
     int zstd_encode;
-    unsigned squawk;
     int filter_dbFlag;
     int filter_mil;
     int filter_interesting;
@@ -74,6 +74,8 @@ struct apiOptions {
     char regList[API_REQ_LIST_MAX * memberSize(struct binCraft, registration) + 1];
     int typeCount;
     char typeList[API_REQ_LIST_MAX * memberSize(struct binCraft, typeCode) + 1];
+    int squawkCount;
+    unsigned squawkList[API_REQ_LIST_MAX];
 };
 
 struct offset {
@@ -123,6 +125,8 @@ struct apiBuffer {
     struct apiEntry **callsignHash;
     uint32_t focus;
     int aircraftJsonCount;
+    // readers hold it while they use the buffer; apiUpdate() takes it to rebuild
+    pthread_rwlock_t lock;
 };
 
 struct apiThread {

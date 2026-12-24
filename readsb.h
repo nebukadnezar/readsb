@@ -172,6 +172,7 @@ typedef enum
     SOURCE_MODE_S_CHECKED, /* data from a Mode S message with full CRC */
     SOURCE_TISB, /* data from a TIS-B extended squitter message */
     SOURCE_ADSR, /* data from a ADS-R extended squitter message */
+    SOURCE_NT, /* data from a ADS-B non transponder extended squitter message */
     SOURCE_ADSB, /* data from a ADS-B extended squitter message */
     SOURCE_PRIO, /* priority input */
 } datasource_t;
@@ -198,7 +199,7 @@ typedef enum
 
     ADDR_MODE_A = 12, /* Mode A */
 
-    ADDR_UNKNOWN = 15/* unknown address format */
+    ADDR_UNKNOWN = 13 /* unknown address format */
 } addrtype_t;
 
 // number of types as defined above
@@ -430,7 +431,10 @@ static inline void *calloc_or_exit(size_t alignment, size_t size, const char *fi
     return buf;
 }
 
-static inline void *mmap_or_exit(size_t size, const char *file, int line) {
+#define CM_HUGEPAGE 1
+#define CM_NO_HUGEPAGE 0
+
+static inline void *mmap_or_exit(size_t size, int huge, const char *file, int line) {
     void *buf = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (buf == MAP_FAILED) {
         fprintf(stderr, "FATAL: cmMmap() of size %lld failed: %s:%d (%s)\n", (long long) size, file, line, strerror(errno));
@@ -441,6 +445,13 @@ static inline void *mmap_or_exit(size_t size, const char *file, int line) {
         #endif
         buf = NULL;
     }
+#ifdef MADV_HUGEPAGE
+    if (buf && huge) {
+        madvise(buf, size, MADV_HUGEPAGE);
+    }
+#else
+    MODES_NOTUSED(huge);
+#endif
     return buf;
 }
 static inline void munmap_or_exit(void *ptr, size_t size, const char *file, int line) {
@@ -452,7 +463,7 @@ static inline void munmap_or_exit(void *ptr, size_t size, const char *file, int 
     return;
 }
 
-#define cmMmap(size) mmap_or_exit(size, __FILE__, __LINE__)
+#define cmMmap(size, huge) mmap_or_exit(size, huge, __FILE__, __LINE__)
 #define cmMunmap(ptr, size) munmap_or_exit(ptr, size, __FILE__, __LINE__)
 
 // disable this ... maybe it test in the future if it makes a diff if i'm bored
@@ -529,8 +540,6 @@ struct _Threads {
     threadT apiUpdate;
 };
 extern struct _Threads Threads;
-
-struct modeMessage;
 
 struct messageBuffer {
     struct modesMessage *msg;
@@ -684,7 +693,7 @@ struct _Modes
     int max_fds;
     int max_fds_api;
     int max_fds_net;
-    int modesClientCount;
+    int openSockets;
     int api_fds_per_thread;
     int total_aircraft_count;
     int json_aircraft_count;
@@ -725,6 +734,7 @@ struct _Modes
     int64_t receiverCount;
     struct net_writer raw_out; // Raw output
     struct net_writer beast_out; // Beast-format output
+    struct net_writer kinetic_out; // Kinetic (SBS-3/BaseStation binary) output
     struct net_writer beast_reduce_out; // Reduced data Beast-format output
     struct net_writer beast_in; // for sending pings to clients sending us beast data
     struct net_writer garbage_out; // Beast-format output
@@ -828,6 +838,8 @@ struct _Modes
     int8_t dump_ignore_synthetic_now;
     int8_t syntethic_now_suppress_errors;
     int8_t ifile_no_synthetic;
+    int8_t sbs_extra_fields; // --devel=sbs_extra_fields: append RSSI (field 23) and aircraft category (field 24) to SBS output
+    int8_t json_age_fields; // --devel=json_age_fields: add various data ages (might add more)
     int8_t tar1090_use_api;
     int8_t verbose;
 
@@ -840,6 +852,7 @@ struct _Modes
     int8_t readProxy;
     int8_t enableClientsJson;
     int8_t forward_mlat; // forward beast mlat messages to beast output ports
+    int8_t forward_mlat_kinetic; // forward mlat messages to the Kinetic output port, independent of forward_mlat (which also affects beast_out)
     int8_t forward_mlat_sbs; // forward mlat messages to sbs output ports
     int8_t beast_forward_noforward;
     int8_t beast_set_noforward_timestamp;
@@ -855,6 +868,7 @@ struct _Modes
 
     int8_t net; // Enable networking
     int8_t net_only; // Enable just networking
+    int8_t net_initialized;
     int8_t jsonLongtype;
     int8_t viewadsb;
     int8_t sbsReduce; // apply beast reduce logic to SBS messages
@@ -865,6 +879,7 @@ struct _Modes
     int8_t json_separate_ground;
 
     int ingestLimitRate;
+    int ingestLimitPositionRate;
     int position_persistence; // Maximum number of consecutive implausible positions from global CPR to invalidate a known position
     int json_reliable;
 
@@ -929,6 +944,9 @@ struct _Modes
     char *net_input_jaero_ports; // jaero SBS input ports
     char *net_input_beast_ports; // List of Beast input TCP ports
     char *net_output_beast_ports; // List of Beast output TCP ports
+    char *net_output_kinetic_ports; // List of Kinetic output TCP ports
+    char *net_kinetic_filter_category; // Kinetic output only: ADS-B emitter categories to filter out, e.g. "C0-C7,A1"
+    char *net_kinetic_filter_hexcode; // Kinetic output only: ICAO hex addresses to filter out, e.g. "3C8E01-3C8E05,3C3EB9"
     char *net_output_beast_reduce_ports; // List of Beast output TCP ports
     char *net_output_asterix_ports; // List of Asterix output TCP ports
     char *net_input_asterix_ports; // List of Asterix input TCP ports
@@ -938,12 +956,11 @@ struct _Modes
     char *net_output_vrs_ports; // List of VRS output TCP ports
     int64_t net_output_vrs_interval;
     int64_t net_output_json_interval;
-    int net_output_json_include_nopos;
     struct net_connector *net_connectors; // client connectors
     int net_connectors_count;
     int net_connectors_size;
     int64_t synthetic_now;
-    char *uuidFile;
+    char uuid[48]; // should only be 37 chars
     char *filename; // Input form file, --ifile option
     char *net_bind_address; // Bind address
     char *json_dir; // Path to json base directory, or NULL not to write json.
@@ -958,6 +975,9 @@ struct _Modes
     int32_t dump_beast_index;
     uint64_t dump_lastReceiverId;
     int8_t dump_compressionLevel;
+    int8_t beast_dated_dirs; // --devel=beast_dated_dirs: organise captures into YYYY-MM-DD subdirs
+    int8_t net_output_json_include_nopos;
+    int8_t net_output_json_wind_triggered;
     int8_t writeTraces;
     int8_t dump_reduce; // only dump beast that would be sent out according to reduce_interval
     int8_t state_only_on_exit;
@@ -1001,6 +1021,7 @@ struct _Modes
     int8_t userLocationValid;
     int8_t userLocationRef;
     int8_t biastee;
+    int8_t bad_tuner;
     int8_t triggerPermWriteDay;
     int8_t acasDay;
     int8_t traceDay;
@@ -1241,7 +1262,7 @@ struct modesMessage
     float calculated_track; // set in speed_check, -1 is invalid
 
     // meteorological
-    int wind_speed;
+    float wind_speed;
     float wind_direction;
     float oat;
     int static_pressure;
@@ -1421,6 +1442,10 @@ enum {
     OptNetJaeroInPorts,
     OptNetBiPorts,
     OptNetBoPorts,
+    OptNetKineticPorts,
+    OptNetKineticForwardMlat,
+    OptNetKineticFilterCategory,
+    OptNetKineticFilterHexcode,
     OptNetAsterixInPorts,
     OptNetAsterixOutPorts,
     OptNetAsterixReduce,
@@ -1435,6 +1460,7 @@ enum {
     OptNetJsonPorts,
     OptNetJsonPortInterval,
     OptNetJsonPortNoPos,
+    OptNetJsonPortWindTriggered,
     OptNetApiPorts,
     OptApiShutdownDelay,
     OptTar1090UseApi,
@@ -1454,6 +1480,7 @@ enum {
     OptGarbage,
     OptDecodeThreads,
     OptUuidFile,
+    OptUuid,
     OptRtlSdrEnableAgc,
     OptRtlSdrPpm,
     OptBeastSerial,
@@ -1524,6 +1551,17 @@ extern "C"
 
     // Provided by readsb.c & viewadsb.c
     void receiverPositionChanged (float lat, float lon, float alt);
+
+// --filter-DF selects DF 0..31 through Modes.filterDFbitset. Messages without a DF
+// (sbs_in) and Mode A/C, whose msgtype is outside that range, are filtered too when
+// the filter is on; shifting the bitset by such a type would be undefined.
+static inline int filteredByDF(const struct modesMessage *mm) {
+    if (!Modes.filterDF)
+        return 0;
+    if (mm->sbs_in || mm->msgtype < 0 || mm->msgtype > 31)
+        return 1;
+    return !(Modes.filterDFbitset & (1u << mm->msgtype));
+}
 
 #ifdef __cplusplus
 }

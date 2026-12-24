@@ -1131,6 +1131,7 @@ static int load_aircraft(char **p, char *end, int64_t now, threadpool_buffer_t *
         traceCleanupNoUnlink(a);
     }
 
+
     goto out;
 err:
     res = -1;

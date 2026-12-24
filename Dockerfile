@@ -7,10 +7,13 @@ RUN --mount=type=bind,source=.,target=/app/git \
     cp -aT /app/git $READSB_BUILD_DIR && \
     cd $READSB_BUILD_DIR && \
     [[ $(uname -m) == x86_64 ]] && MARCH=" -march=nehalem" || MARCH="" && \
-    make -j$(nproc) RTLSDR=yes OPTIMIZE="-O2 $MARCH" && \
+    make -j$(nproc) RTLSDR=yes OPTIMIZE="-O2 $MARCH" &&\
     mv readsb /usr/local/bin && \
     mv viewadsb /usr/local/bin && \
     chmod +x /usr/local/bin/viewadsb /usr/local/bin/readsb && \
+    make clean && \
+    make -j$(nproc) WITH_UUIDS=yes OPTIMIZE="-O2 $MARCH" && \
+    mv readsb /usr/local/bin/readsb-with-uuids && \
     make clean && \
     make -j$(nproc) PRINT_UUIDS=yes TRACKS_UUID=yes OPTIMIZE="-O2 $MARCH" && \
     mv readsb /usr/local/bin/readsb-uuid && \
@@ -19,10 +22,10 @@ RUN --mount=type=bind,source=.,target=/app/git \
     chmod +x /usr/local/bin/readsb-uuid && \
     rm -rf $READSB_BUILD_DIR && \
     mkdir -p  /usr/local/share/tar1090 && \
-    wget -O /usr/local/share/tar1090/aircraft.csv.gz https://github.com/wiedehopf/tar1090-db/raw/csv/aircraft.csv.gz && \
+    wget --timeout 10 --tries=6 --retry-connrefused --retry-on-http-error=404,429,500,502,503,504 -O /usr/local/share/tar1090/aircraft.csv.gz https://raw.githubusercontent.com/wiedehopf/tar1090-db/csv/aircraft.csv.gz && \
     true
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 RUN \
     --mount=type=bind,from=builder,source=/,target=/builder/ \
     apt-get update && \
