@@ -191,6 +191,8 @@ static void configSetDefaults(void) {
     Modes.netIngest = 0;
     Modes.ingestLimitRate = 5420;
     Modes.ingestLimitPositionRate = 300;
+    Modes.ingestNewAircraftBurst = 2000;
+    Modes.ingestNewAircraftRate = 50;
     Modes.json_trace_interval = 20 * 1000;
     Modes.traceLastMax = 96;
     Modes.beforeLandHighRes = 128;
@@ -2476,6 +2478,13 @@ static error_t parse_opt(int key, char *arg, struct argp_state *state) {
                 }
                 if (strcasecmp(token[0], "ingestLimitPositionRate") == 0 && token[1]) {
                     Modes.ingestLimitPositionRate = atoi(token[1]);
+                }
+                // with --net-ingest, limit how many new aircraft a single client can create
+                if (strcasecmp(token[0], "ingestNewAircraftBurst") == 0 && token[1]) {
+                    Modes.ingestNewAircraftBurst = imax(1, atoi(token[1]));
+                }
+                if (strcasecmp(token[0], "ingestNewAircraftRate") == 0 && token[1]) {
+                    Modes.ingestNewAircraftRate = imax(1, atoi(token[1]));
                 }
                 if (strcasecmp(token[0], "sbs_override_squawk") == 0 && token[1]) {
                     Modes.sbsOverrideSquawk = atoi(token[1]);

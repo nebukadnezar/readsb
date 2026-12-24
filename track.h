@@ -714,6 +714,9 @@ void from_state_all(struct state_all *in, struct state *in2, struct aircraft *a 
 struct modesMessage;
 struct aircraft *trackUpdateFromMessage (struct modesMessage *mm);
 
+// to be checked before aircraftCreate() for a message from the network
+int newAircraftAllowed(struct modesMessage *mm, int64_t now);
+
 void trackMatchAC(int64_t now);
 void trackRemoveStale(int64_t now);
 

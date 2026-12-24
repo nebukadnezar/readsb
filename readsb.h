@@ -881,6 +881,8 @@ struct _Modes
 
     int ingestLimitRate;
     int ingestLimitPositionRate;
+    int ingestNewAircraftBurst; // --net-ingest: new aircraft a client can create at once
+    int ingestNewAircraftRate; // --net-ingest: new aircraft per second a client can create after that
     int position_persistence; // Maximum number of consecutive implausible positions from global CPR to invalidate a known position
     int json_reliable;
 

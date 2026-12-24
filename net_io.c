@@ -335,6 +335,8 @@ static struct client *createSocketClient(struct net_service *service, int fd, ch
     c->last_read = now;
     c->connectedSince = now;
     c->last_read_flush = now;
+    c->newAircraftTokens = Modes.ingestNewAircraftBurst;
+    c->newAircraftRefill = now;
 
 
     c->proxy_string[0] = '\0';
@@ -6399,6 +6401,10 @@ static int decodeUatMessage(struct client *c, char *msg, int remote, int64_t now
         if (success) {
             struct aircraft *a = aircraftGet(mm->addr);
             if (!a) { // If it's a currently unknown aircraft....
+                if (!newAircraftAllowed(mm, now)) {
+                    som = p + 1;
+                    continue;
+                }
                 a = aircraftCreate(mm->addr); // ., create a new record for it,
             }
             // ignore the first UAT message

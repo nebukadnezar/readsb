@@ -2085,6 +2085,35 @@ static int accept_cpr(struct aircraft *a, struct modesMessage *mm) {
     return 0;
 }
 
+// With --net-ingest each client can only create a limited number of new aircraft:
+// a burst of ingestNewAircraftBurst, after that ingestNewAircraftRate per second.
+// Otherwise a single client could fill the memory with made up addresses.
+// Messages for aircraft which are already known are not affected.
+int newAircraftAllowed(struct modesMessage *mm, int64_t now) {
+    struct client *c = mm->client;
+    if (!Modes.netIngest || !c) {
+        return 1;
+    }
+    if (now > c->newAircraftRefill) {
+        c->newAircraftTokens += (now - c->newAircraftRefill) * (Modes.ingestNewAircraftRate / 1000.0);
+        if (c->newAircraftTokens > Modes.ingestNewAircraftBurst) {
+            c->newAircraftTokens = Modes.ingestNewAircraftBurst;
+        }
+        c->newAircraftRefill = now;
+    }
+    if (c->newAircraftTokens < 1) {
+        static int64_t antiSpam;
+        if (now > antiSpam) {
+            antiSpam = now + 30 * SECONDS;
+            fprintf(stderr, "new aircraft limit reached (burst %d, %d per second), ignoring new aircraft from: %s port %s %s\n",
+                    Modes.ingestNewAircraftBurst, Modes.ingestNewAircraftRate, c->host, c->port, c->proxy_string);
+        }
+        return 0;
+    }
+    c->newAircraftTokens -= 1;
+    return 1;
+}
+
 //
 //=========================================================================
 //
@@ -2186,6 +2215,10 @@ struct aircraft *trackUpdateFromMessage(struct modesMessage *mm) {
     a = aircraftGet(mm->addr);
     if (!a) { // If it's a currently unknown aircraft....
         if (mm->address_reliable) {
+            if (!newAircraftAllowed(mm, now)) {
+                res = NULL;
+                goto exit;
+            }
             a = aircraftCreate(mm->addr); // ., create a new record for it,
         } else {
             //fprintf(stderr, "%06x: !a && !addressReliable(mm)\n", mm->addr);
