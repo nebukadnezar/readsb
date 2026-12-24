@@ -5512,6 +5512,95 @@ static int handleCommandSocket(struct client *c, char *p, int remote, int64_t no
     }
     return 0;
 }
+// Settings commands (ownship, NIC/NACp clamping, gain, EFB rates) change global state.
+// viewadsb takes them from the readsb it is connected to. readsb takes them from
+// a viewadsb running on the same computer, from other peers only with --net-remote-config.
+static int clientIsLocal(struct client *c) {
+    if (c->serial) {
+        return 1;
+    }
+    struct sockaddr_storage ss;
+    socklen_t len = sizeof(ss);
+    memset(&ss, 0, sizeof(ss));
+    if (getpeername(c->fd, (struct sockaddr *) &ss, &len) != 0) {
+        return 0;
+    }
+    if (ss.ss_family == AF_UNIX) {
+        return 1;
+    }
+    if (ss.ss_family == AF_INET) {
+        struct sockaddr_in *sa = (struct sockaddr_in *) &ss;
+        return (ntohl(sa->sin_addr.s_addr) >> 24) == 127;
+    }
+    if (ss.ss_family == AF_INET6) {
+        struct sockaddr_in6 *sa = (struct sockaddr_in6 *) &ss;
+        if (IN6_IS_ADDR_LOOPBACK(&sa->sin6_addr)) {
+            return 1;
+        }
+        if (IN6_IS_ADDR_V4MAPPED(&sa->sin6_addr)) {
+            return sa->sin6_addr.s6_addr[12] == 127;
+        }
+    }
+    return 0;
+}
+
+static int settingsAllowed(struct client *c) {
+    if (Modes.viewadsb || Modes.netRemoteConfig) {
+        return 1;
+    }
+    // behind a proxy every client looks local, so no exception for local peers on ingest servers
+    if (!Modes.netIngest && !Modes.readProxy && clientIsLocal(c)) {
+        return 1;
+    }
+    static int64_t antiSpam;
+    int64_t now = mstime();
+    if (now > antiSpam) {
+        antiSpam = now + 60 * SECONDS;
+        fprintf(stderr, "%s: ignoring settings command from %s port %s, use --net-remote-config to accept them\n",
+                c->service ? c->service->descr : "?", c->host, c->port);
+    }
+    return 0;
+}
+
+// Set the ownship from text received from the network or the command line.
+// Only hex digits / letters and digits are taken, the ownship is sent on to
+// beast clients, the EFB and the log. Returns 1 if the ownship was set.
+int ownshipSetHex(const char *str, int len) {
+    char hexstr[8];
+    int i;
+    for (i = 0; i < 6 && i < len && str[i] && str[i] != ' '; i++) {
+        if (!isxdigit((unsigned char) str[i])) {
+            return 0;
+        }
+        hexstr[i] = str[i];
+    }
+    hexstr[i] = '\0';
+    if (i == 0) {
+        return 0;
+    }
+    Modes.ownship_hex = (uint32_t) strtol(hexstr, NULL, 16);
+    Modes.ownship_callsign[0] = '\0';
+    return 1;
+}
+
+int ownshipSetCallsign(const char *str, int len) {
+    char callsign[9] = { 0 }; // all of it is copied, the unused part has to be zero
+    int i;
+    for (i = 0; i < 8 && i < len && str[i] && str[i] != ' '; i++) {
+        if (!isalnum((unsigned char) str[i])) {
+            return 0;
+        }
+        callsign[i] = toupper((unsigned char) str[i]);
+    }
+    callsign[i] = '\0';
+    if (i == 0) {
+        return 0;
+    }
+    Modes.ownship_hex = 0;
+    memcpy(Modes.ownship_callsign, callsign, sizeof(callsign));
+    return 1;
+}
+
 //
 // Handle a Beast command message.
 // Currently, we just look for the Mode A/C command message
@@ -5544,47 +5633,24 @@ static int handleBeastCommand(struct client *c, char *p, int remote, int64_t now
                 dropHalfUntil(now, c, now + PING_REDUCE_DURATION, "server requested slowdown");
                 break;
         }
+    } else if ((p[0] == 'O' || p[0] == 'G' || p[0] == 'E' || p[0] == 'N') && !settingsAllowed(c)) {
+        // settings command from a peer which isn't allowed to change them
     } else if (p[0] == 'O') {
         // Ownship command from viewadsb client
         // Format: OH<hex> for hex ID, OC<callsign> for callsign, OX to clear
         switch (p[1]) {
             case 'H':
                 // Set ownship by hex ID
-                {
-                    char hexstr[8];
-                    int i;
-                    for (i = 0; i < 6 && p[2+i] && p[2+i] != ' '; i++) {
-                        hexstr[i] = p[2+i];
-                    }
-                    hexstr[i] = '\0';
-                    if (i > 0) {
-                        Modes.ownship_hex = (uint32_t)strtol(hexstr, NULL, 16);
-                        Modes.ownship_callsign[0] = '\0';
-                        feedEvent("Ownship set by client to hex: %06X", Modes.ownship_hex);
-                        broadcastOwnshipConfig();  // Notify other clients
-                    }
+                if (ownshipSetHex(p + 2, 6)) {
+                    feedEvent("Ownship set by client to hex: %06X", Modes.ownship_hex);
+                    broadcastOwnshipConfig();  // Notify other clients
                 }
                 break;
             case 'C':
                 // Set ownship by callsign
-                {
-                    char callsign[9];
-                    int i;
-                    for (i = 0; i < 8 && p[2+i] && p[2+i] != ' ' && p[2+i] != '\n'; i++) {
-                        callsign[i] = p[2+i];
-                        // Convert to uppercase
-                        if (callsign[i] >= 'a' && callsign[i] <= 'z') {
-                            callsign[i] -= 32;
-                        }
-                    }
-                    callsign[i] = '\0';
-                    if (i > 0) {
-                        Modes.ownship_hex = 0;
-                        strncpy(Modes.ownship_callsign, callsign, 8);
-                        Modes.ownship_callsign[8] = '\0';
-                        feedEvent("Ownship set by client to callsign: %s", Modes.ownship_callsign);
-                        broadcastOwnshipConfig();  // Notify other clients
-                    }
+                if (ownshipSetCallsign(p + 2, 8)) {
+                    feedEvent("Ownship set by client to callsign: %s", Modes.ownship_callsign);
+                    broadcastOwnshipConfig();  // Notify other clients
                 }
                 break;
             case 'X':
@@ -7116,7 +7182,9 @@ static int readBeast(struct client *c, int64_t now, struct messageBuffer *mb) {
             }
             
             int16_t gain = (b1 << 8) | b2;
-            Modes.received_gain = gain;
+            if (settingsAllowed(c)) {
+                Modes.received_gain = gain;
+            }
             c->som = p;
             continue;
         } else if (ch == 'E') {
@@ -7141,8 +7209,10 @@ static int readBeast(struct client *c, int64_t now, struct messageBuffer *mb) {
             
             int16_t ownship_rate = (bytes[0] << 8) | bytes[1];
             int16_t traffic_rate = (bytes[2] << 8) | bytes[3];
-            Modes.received_efb_ownship_rate = ownship_rate / 10.0f;
-            Modes.received_efb_traffic_rate = traffic_rate / 10.0f;
+            if (settingsAllowed(c)) {
+                Modes.received_efb_ownship_rate = ownship_rate / 10.0f;
+                Modes.received_efb_traffic_rate = traffic_rate / 10.0f;
+            }
             c->som = p;
             continue;
         } else if (ch == 'F') {
@@ -7171,14 +7241,16 @@ static int readBeast(struct client *c, int64_t now, struct messageBuffer *mb) {
             if (p + 1 >= c->eod) break;  // need 2 more bytes
             int nic_min = (uint8_t)*p++ & 0x0F;
             int nacp_min = (uint8_t)*p++ & 0x0F;
-            Modes.gdl90_nic_min = nic_min;
-            Modes.gdl90_nacp_min = nacp_min;
+            if (settingsAllowed(c)) {
+                Modes.gdl90_nic_min = nic_min;
+                Modes.gdl90_nacp_min = nacp_min;
+            }
             c->som = p;
             continue;
         } else if (ch == 'O') {
             // Ownship command from readsb server
             // Format: 0x1a + O + type + data
-            // Always set Modes.ownship_* so trackIsOwnship() works for surface CPR decoding
+            // Sets Modes.ownship_* so trackIsOwnship() works for surface CPR decoding
             p++;
             if (p >= c->eod) {
                 break;  // need more data
@@ -7186,8 +7258,10 @@ static int readBeast(struct client *c, int64_t now, struct messageBuffer *mb) {
             char otype = *p++;
             if (otype == 'X') {
                 // Clear ownship: 0x1a + O + X (3 bytes total)
-                Modes.ownship_hex = 0;
-                Modes.ownship_callsign[0] = '\0';
+                if (settingsAllowed(c)) {
+                    Modes.ownship_hex = 0;
+                    Modes.ownship_callsign[0] = '\0';
+                }
                 c->som = p;
                 continue;
             } else if (otype == 'H') {
@@ -7195,11 +7269,9 @@ static int readBeast(struct client *c, int64_t now, struct messageBuffer *mb) {
                 if (p + 6 > c->eod) {
                     break;  // need more data
                 }
-                char hexstr[7];
-                memcpy(hexstr, p, 6);
-                hexstr[6] = '\0';
-                Modes.ownship_hex = (uint32_t)strtol(hexstr, NULL, 16);
-                Modes.ownship_callsign[0] = '\0';
+                if (settingsAllowed(c)) {
+                    ownshipSetHex(p, 6);
+                }
                 c->som = p + 6;
                 continue;
             } else if (otype == 'C') {
@@ -7207,13 +7279,10 @@ static int readBeast(struct client *c, int64_t now, struct messageBuffer *mb) {
                 if (p + 8 > c->eod) {
                     break;  // need more data
                 }
-                memcpy(Modes.ownship_callsign, p, 8);
-                Modes.ownship_callsign[8] = '\0';
-                // Trim trailing spaces
-                for (int i = 7; i >= 0 && Modes.ownship_callsign[i] == ' '; i--) {
-                    Modes.ownship_callsign[i] = '\0';
+                // the callsign is padded with spaces, ownshipSetCallsign stops at the first one
+                if (settingsAllowed(c)) {
+                    ownshipSetCallsign(p, 8);
                 }
-                Modes.ownship_hex = 0;
                 c->som = p + 8;
                 continue;
             } else {

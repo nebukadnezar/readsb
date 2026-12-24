@@ -849,6 +849,7 @@ struct _Modes
     int8_t netReceiverIdPrint;
     int8_t netReceiverIdJson;
     int8_t netIngest;
+    int8_t netRemoteConfig; // accept settings commands from peers which are not on this computer
     int8_t readProxy;
     int8_t enableClientsJson;
     int8_t forward_mlat; // forward beast mlat messages to beast output ports
@@ -1476,6 +1477,7 @@ enum {
     OptNetReceiverId,
     OptNetReceiverIdJson,
     OptNetIngest,
+    OptNetRemoteConfig,
     OptSdrBufSize,
     OptGarbage,
     OptDecodeThreads,

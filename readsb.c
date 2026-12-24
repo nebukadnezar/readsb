@@ -2315,6 +2315,9 @@ static error_t parse_opt(int key, char *arg, struct argp_state *state) {
         case OptNetIngest:
             Modes.netIngest = 1;
             break;
+        case OptNetRemoteConfig:
+            Modes.netRemoteConfig = 1;
+            break;
         case OptUuidFile:
             {
                 // COMPAT note: do not error exit no matter the file validity

@@ -250,6 +250,8 @@ void sendNicNacpClampCommand(int fd, int nic_min, int nacp_min);
 void broadcastGain(void);
 void broadcastEfbRates(void);
 void broadcastOwnshipConfig(void);
+int ownshipSetHex(const char *str, int len);
+int ownshipSetCallsign(const char *str, int len);
 void broadcastNicNacpClampConfig(void);
 void feedEvent(const char *format, ...) __attribute__ ((format(printf, 1, 2)));
 void feedStatusUpdate(int64_t now);

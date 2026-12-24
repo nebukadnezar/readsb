@@ -487,6 +487,8 @@ and in another terminal or screen run viewadsb:
 
 Once up and running and you can see your own aircraft in viewadsb, set the ownship in viewadsb to your flight (press 'o' and enter your callsign or hex id), and that will be sent to readsb to set the ownship, which in turn sends this to Foreflight as the ownship, giving you full visibility of where in the world you are (and independent of your inflight entertainment screen).
 
+readsb accepts these settings (ownship, NIC/NACp clamping) from a viewadsb running on the same computer. If viewadsb runs on another computer, start readsb with ```--net-remote-config```. Only do that in a network you trust, anyone who can reach the Beast output port can then change the ownship.
+
 Also, if your laptop is connected to inflight internet, you'll be feeding your position into the flyrealtraffic.com system, making many a simulator pilot very happy! Omit the --net-connector feed.flyrealtaffic.com... option in the command if you don't want to do that.
 
 ## viewadsb
@@ -664,6 +666,7 @@ Network options:
   --net-sbs-reduce                                               Apply beast reduce logic and interval to SBS outputs
   --net-receiver-id                                              forward receiver ID
   --net-ingest                                                   primary ingest node
+  --net-remote-config                                            accept settings commands (ownship, NIC/NACp clamping, gain, EFB rates) from any network peer, by default only from this computer (default: off)
   --net-garbage=<ports>                                          timeout receivers, output messages from timed out receivers as beast on <ports>
   --decode-threads=<n>                                           Number of decode threads, either 1 or 2 (default: 1). Only use 2 when you have beast traffic > 200 MBit/s, expect 1.4x speedup for 2x CPU
   --uuid-file=<path>                                             path to UUID file
