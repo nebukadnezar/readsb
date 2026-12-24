@@ -22,7 +22,84 @@ Or check here on how to further install a webinterface and other useful stuff:
 - https://github.com/wiedehopf/adsb-wiki/wiki/Building-readsb-from-source
 - https://github.com/wiedehopf/adsb-wiki/wiki/Raspbian-Lite:-ADS-B-receiver
 
-For macOS build and info, check the [macOS](##macos) section
+For macOS specific info, check the [macOS](#macos-1) section
+
+## Downloads for macOS and Windows
+
+Ready to use builds with RTL-SDR support, together with a script that starts a feed to
+[RealTraffic](https://www.flyrealtraffic.com/feeders/), are attached to the
+[releases](https://github.com/nebukadnezar/readsb/releases/latest):
+
+- `readsb-realtraffic-<version>-macos-arm64.zip`: Macs with Apple silicon
+- `readsb-realtraffic-<version>-macos-x86_64.zip`: Macs with an Intel processor
+- `readsb-realtraffic-<version>-windows-x64.zip`: Windows 10 and 11
+
+Unpack the zip file and follow the README.txt in it. The programs are not signed, README.txt explains
+what to do about the warnings of macOS and Windows.
+
+## Building
+
+These are the commands the [release workflow](.github/workflows/release.yml) uses. They build `readsb` and
+`viewadsb` with RTL-SDR support in the source directory. All of them start with the source code:
+
+```
+git clone https://github.com/nebukadnezar/readsb.git
+cd readsb
+```
+
+### Linux: Debian, Ubuntu, Raspberry Pi OS
+
+```
+sudo apt-get update
+sudo apt-get install -y git build-essential pkg-config \
+    libusb-1.0-0-dev librtlsdr-dev libncurses-dev zlib1g-dev libzstd-dev
+make -j4 RTLSDR=yes
+```
+
+Fedora uses the same `make` command, the packages are (not part of the automatic builds):
+```
+sudo dnf install git gcc make pkgconf-pkg-config \
+    libusb1-devel rtl-sdr-devel ncurses-devel zlib-devel libzstd-devel
+```
+
+### macOS
+
+Install [Homebrew](https://brew.sh) first.
+
+```
+brew install librtlsdr libusb ncurses zstd pkg-config
+make -j4 RTLSDR=yes RTLSDR_PREFIX="$(brew --prefix)"
+```
+
+`packaging/macos/package.sh` builds and creates the zip file in `dist/`.
+
+### Windows
+
+readsb runs on Windows with the help of [Cygwin](https://cygwin.com). Download
+[setup-x86_64.exe](https://cygwin.com/setup-x86_64.exe) and install these packages, for example by running this in
+the folder with the downloaded file:
+
+```
+setup-x86_64.exe -q -P gcc-core,git,libncurses-devel,libusb1.0-devel,libzstd-devel,make,pkg-config,terminfo,zip,zlib-devel
+```
+
+Then, in the Cygwin terminal, get the source code as shown above and build. Cygwin has no librtlsdr package, the
+first command builds the version of [RTL-SDR Blog](https://github.com/rtlsdrblog/rtl-sdr-blog):
+
+```
+packaging/windows/build-librtlsdr.sh librtlsdr
+make -j4 RTLSDR=yes RTLSDR_PREFIX="$PWD/librtlsdr"
+```
+
+`packaging/windows/package.sh` does both and creates the zip file in `dist/`, with everything that is needed to run
+readsb on a PC without Cygwin.
+
+The dongle needs the WinUSB driver, install it with [Zadig](https://zadig.akeo.ie). The ping column of the feed status
+page only works when readsb is started as administrator.
+
+### Testing a build
+
+`packaging/smoke_test.sh .` checks the programs in the current directory without a receiver or an internet connection.
 
 ## Credits / history
 
@@ -286,17 +363,7 @@ You may need to modify the Makefile to point at where on your mac you have the s
 This in turn depends on whether you're using macports or homebrew for those libs and includes. The Makefile has paths
 pre-set for homebrew.
 
-These packages are needed, possibly more:
-
-```
-git librtlsdr libusb ncurses
-```
-
-Build using:
-
-```
-make -j4 RTLSDR=yes
-```
+See [Building](#building) for the packages and the build command.
 
 You can run it from the command line (try `screen -S readsb` and run it in there, press ctrl-A to detach the terminal)
 Example command line:
@@ -315,7 +382,7 @@ Example command line:
 # optional listen ports:
 --net-ri-port 30001 --net-ro-port 30002 --net-sbs-port 30003 --net-bi-port 30004,30104 --net-bo-port 30005
 # optional sending of data to an aggregator:
---net-connector feed.flyrealtraffic.com,30004,beast_reduce_plus_out,7817bd08-f226-11ef-ba9e-072eee452592
+--net-connector feed.flyrealtraffic.com,30004,beast_reduce_plus_out,uuid=<your feeder UUID>
 ```
 
 For a graphical interface, the tar1090 webinterface is recommended: https://github.com/wiedehopf/tar1090

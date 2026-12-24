@@ -1,0 +1,229 @@
+name: desktop binaries
+
+# Builds the downloads for macOS and Windows. On a tag rt-v* they are attached to
+# a draft release, publishing it is a manual step.
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "rt-v*"
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    # no download for linux, this only checks that the build described in README.md works
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+    - name: Install packages
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y git build-essential pkg-config \
+            libusb-1.0-0-dev librtlsdr-dev libncurses-dev zlib1g-dev libzstd-dev
+    - name: Build
+      run: make -j4 RTLSDR=yes
+    - name: Smoke test
+      run: packaging/smoke_test.sh .
+    - name: Test the epoll shim used on Windows
+      run: |
+        cc -std=c11 -D_GNU_SOURCE -DEPOLL_SHIM_TEST -Wall -W -pthread \
+            compat/cygwin/test_epoll_shim.c compat/cygwin/epoll_shim.c -o test_epoll_shim
+        ./test_epoll_shim
+
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - runner: macos-15-intel
+          arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+    - name: Install packages
+      run: brew install librtlsdr libusb ncurses zstd pkg-config
+    - name: Versions
+      run: |
+        sw_vers
+        uname -a
+        cc --version
+        brew list --versions librtlsdr libusb ncurses zstd
+        test "$(uname -m)" = "${{ matrix.arch }}"
+    - name: Build and package
+      run: packaging/macos/package.sh
+    - name: Test the package
+      run: |
+        mkdir "unpacked here"
+        cd "unpacked here"
+        unzip -q ../dist/readsb-realtraffic-*.zip
+        cd readsb-realtraffic-*
+        otool -L readsb
+        ../../packaging/smoke_test.sh .
+        # the terminal view can start
+        TERM=xterm-256color ./readsb --interactive --net --auto-exit 3 > /dev/null < /dev/null
+        echo 01234567-89ab-cdef-0123-456789abcdef > realtraffic_uuid.txt
+        READSB_DRY_RUN=1 "./Start feeding RealTraffic.command"
+        READSB_DRY_RUN=1 "./View traffic (viewadsb).command"
+    - uses: actions/upload-artifact@v7
+      with:
+        name: macos-${{ matrix.arch }}
+        path: dist/readsb-realtraffic-*.zip
+        if-no-files-found: error
+
+  macos-arm64-cross:
+    # the download for Apple silicon, built on an Intel runner because arm64 runners
+    # were not being assigned (December 2026). It cannot be started here, so test it
+    # on a Mac with Apple silicon before publishing the draft release:
+    #   packaging/smoke_test.sh <unpacked folder>
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+    - name: Fetch the arm64 libraries
+      run: |
+        sw_vers
+        packaging/macos/fetch-arm64-libs.sh arm64_sequoia
+    - name: Build and package
+      run: TARGET_ARCH=arm64 packaging/macos/package.sh
+    - name: Look at the package
+      run: |
+        mkdir unpacked && cd unpacked
+        unzip -q ../dist/readsb-realtraffic-*.zip
+        cd readsb-realtraffic-*
+        cat README.txt
+        file readsb lib/*.dylib
+        otool -L readsb lib/*.dylib
+        codesign -v readsb viewadsb lib/*.dylib
+    - uses: actions/upload-artifact@v7
+      with:
+        name: macos-arm64-cross
+        path: dist/readsb-realtraffic-*.zip
+        if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      # a login shell with only Cygwin in its PATH that stays in the current folder
+      CYGWIN_NOWINPATH: 1
+      CHERE_INVOKING: 1
+    defaults:
+      run:
+        shell: C:\cygwin\bin\bash.exe --login -eo pipefail -o igncr '{0}'
+    steps:
+    - name: Keep line endings
+      shell: pwsh
+      run: git config --global core.autocrlf input
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+    - uses: cygwin/cygwin-install-action@v7
+      with:
+        install-dir: C:\cygwin
+        # same list as in README.md
+        packages: |
+          gcc-core
+          git
+          libncurses-devel
+          libusb1.0-devel
+          libzstd-devel
+          make
+          pkg-config
+          terminfo
+          zip
+          zlib-devel
+    - name: Versions
+      run: |
+        uname -a
+        echo "PATH=$PATH"
+        cygcheck -c -d cygwin cygwin-devel gcc-core binutils make git zip pkg-config pkgconf \
+            libusb1.0 libusb1.0-devel libncursesw10 libncurses-devel terminfo \
+            zlib0 zlib-devel libzstd1 libzstd-devel || true
+        for tool in gcc make git zip pkg-config strip cygcheck; do command -v "$tool"; done
+        gcc --version
+        for lib in libusb-1.0 ncurses libzstd zlib; do
+            echo "$lib: $(pkg-config --modversion "$lib"), $(pkg-config --cflags --libs "$lib")"
+        done
+        # the checkout belongs to a different Windows user
+        git config --global --add safe.directory '*'
+        git status --short
+        git log -1 --oneline
+    - name: Test the epoll shim
+      run: |
+        gcc -std=c11 -D_GNU_SOURCE -DEPOLL_SHIM_TEST -Wall -W -pthread \
+            compat/cygwin/test_epoll_shim.c compat/cygwin/epoll_shim.c -o test_epoll_shim.exe
+        ./test_epoll_shim.exe
+    - name: Build and package
+      run: packaging/windows/package.sh
+    - name: Smoke test in Cygwin
+      run: packaging/smoke_test.sh .
+    - name: Unpack
+      shell: pwsh
+      run: |
+        $zip = Get-ChildItem dist\readsb-realtraffic-*.zip
+        Expand-Archive -Path $zip.FullName -DestinationPath "unpacked here"
+        $dir = Get-ChildItem "unpacked here" -Directory
+        Rename-Item $dir.FullName "package"
+    - name: Test the package without Cygwin
+      shell: cmd
+      working-directory: unpacked here\package
+      run: |
+        set "PATH=%SystemRoot%\System32;%SystemRoot%"
+        bin\readsb.exe --version || exit /b 1
+        bin\viewadsb.exe --version || exit /b 1
+        echo -- network only, 5 seconds
+        bin\readsb.exe --quiet --net --net-bind-address 127.0.0.1 --net-bo-port 30005 --auto-exit 5 || exit /b 1
+        echo -- terminal view with each of the terminal descriptions
+        set "TERM=cygwin"
+        bin\readsb.exe --interactive --net --auto-exit 3 >nul <nul || exit /b 1
+        set "TERM=xterm-256color"
+        bin\readsb.exe --interactive --net --auto-exit 3 >nul <nul || exit /b 1
+        set "TERM="
+        echo -- start scripts
+        set "READSB_DRY_RUN=1"
+        call "Start feeding RealTraffic.bat" <nul && exit /b 1
+        echo not-a-uuid>realtraffic_uuid.txt
+        call "Start feeding RealTraffic.bat" <nul && exit /b 1
+        echo 01234567-89ab-cdef-0123-456789abcdef>realtraffic_uuid.txt
+        call "Start feeding RealTraffic.bat" || exit /b 1
+        call "View traffic (viewadsb).bat" || exit /b 1
+        echo -- without a dongle readsb has to end with an error, not crash
+        bin\readsb.exe --quiet --device-type rtlsdr --gain auto --auto-exit 5
+        if not "%ERRORLEVEL%"=="1" exit /b 1
+        exit /b 0
+    - uses: actions/upload-artifact@v7
+      with:
+        name: windows-x64
+        path: dist/readsb-realtraffic-*.zip
+        if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/rt-v')
+    needs: [linux, macos, macos-arm64-cross, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+    - uses: actions/download-artifact@v8
+      with:
+        path: dist
+        merge-multiple: true
+    - name: Create a draft release
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        ls -l dist
+        gh release create "$GITHUB_REF_NAME" dist/readsb-realtraffic-*.zip \
+            --repo "$GITHUB_REPOSITORY" --draft --title "readsb for RealTraffic ${GITHUB_REF_NAME#rt-v}" \
+            --notes "Downloads for macOS (Apple silicon: arm64, Intel: x86_64) and Windows (x64). README.txt in the zip file explains how to start. Instructions: https://www.flyrealtraffic.com/feeders/"

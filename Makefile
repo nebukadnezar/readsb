@@ -41,6 +41,12 @@ else ifeq ($(UNAME), Darwin)
     LDFLAGS += -L/opt/homebrew/lib
     LIBS = -pthread -lpthread -lm -lzstd
     COMPAT += compat/apple/epoll_shim.o
+else ifneq ($(findstring CYGWIN,$(UNAME)),)
+    CFLAGS += -D_GNU_SOURCE -D_DEFAULT_SOURCE
+    LIBS = -pthread -lpthread -lm -lzstd
+    CFLAGS += -Drtlsdr_STATIC # no visibility attributes in rtl-sdr.h, they only cause warnings here
+    COMPAT += compat/cygwin/epoll_shim.o
+    EXEEXT = .exe
 else
     LIBS = -pthread -lpthread -lm -lrt -lzstd
 endif
@@ -196,11 +202,11 @@ readsb: readsb.o argp.o anet.o interactive.o mode_ac.o mode_s.o comm_b.o json_ou
 	$(CC) -o $@ $^ $(LDFLAGS) $(LIBS) $(LIBS_SDR) $(OPTIMIZE)
 
 viewadsb: readsb
-	rm -f viewadsb
-	cp readsb viewadsb
+	rm -f viewadsb$(EXEEXT)
+	cp readsb$(EXEEXT) viewadsb$(EXEEXT)
 
 clean:
-	rm -f *.o uat2esnt/*.o oneoff/*.o compat/clock_gettime/*.o compat/clock_nanosleep/*.o compat/apple/*.o readsb viewadsb cprtests crctests oneoff/convert_benchmark
+	rm -f *.o uat2esnt/*.o oneoff/*.o compat/clock_gettime/*.o compat/clock_nanosleep/*.o compat/apple/*.o compat/cygwin/*.o readsb$(EXEEXT) viewadsb$(EXEEXT) cprtests crctests oneoff/convert_benchmark
 
 .PHONY: test cprtest crctest
 

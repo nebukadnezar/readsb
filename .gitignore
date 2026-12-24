@@ -11,3 +11,8 @@ viewadsb
 .version
 cprtests
 crctests
+build-tmp/
+dist/
+smoke.*/
+*.exe
+librtlsdr/

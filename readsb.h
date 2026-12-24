@@ -100,7 +100,7 @@
 #include <zstd.h>
 #include <sys/mman.h>
 
-#ifndef __APPLE__
+#if !defined(__APPLE__) && !defined(__CYGWIN__)
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #endif
