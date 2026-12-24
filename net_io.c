@@ -2139,6 +2139,12 @@ void feedStatusUpdate(int64_t now) {
 // viewadsb side: parse a status record received from readsb into Modes.feed
 static void feedParseRecord(char *text) {
     struct feedStatus *fs = &Modes.feed;
+    // the text is shown on the terminal, only keep printable ASCII
+    for (char *t = text; *t; t++) {
+        if ((unsigned char) *t < 32 || (unsigned char) *t > 126) {
+            *t = '?';
+        }
+    }
     char type = text[0];
     if (type != 'D' && type != 'C' && type != 'E') {
         return;
@@ -9507,6 +9513,31 @@ static void gdl90ProcessDiscovery(void) {
 
     buf[len] = '\0';
 
+    // The announcement decides where the traffic data is sent, so only take it from
+    // the local network: an EFB is on the same network, and anything else could
+    // redirect the data or make readsb send it to a third party.
+    uint32_t src = ntohl(sender_addr.sin_addr.s_addr);
+    int localNet = (src >> 24) == 10 // 10.0.0.0/8
+        || (src >> 20) == 0xAC1 // 172.16.0.0/12
+        || (src >> 16) == 0xC0A8 // 192.168.0.0/16
+        || (src >> 16) == 0xA9FE // 169.254.0.0/16 link local
+        || (src >> 22) == 0x191 // 100.64.0.0/10 carrier grade NAT / shared
+        || (src >> 24) == 127;
+    if (!localNet) {
+        static int64_t antiSpam;
+        int64_t now = mstime();
+        if (now > antiSpam) {
+            antiSpam = now + 60 * SECONDS;
+            fprintf(stderr, "GDL90: ignoring EFB announcement from %s, not a local network address (use --gdl90-ip instead)\n",
+                    inet_ntoa(sender_addr.sin_addr));
+        }
+        return;
+    }
+    // stay with the EFB we are sending to until it times out
+    if (Modes.gdl90_target_valid && Modes.gdl90_target_addr.sin_addr.s_addr != sender_addr.sin_addr.s_addr) {
+        return;
+    }
+
     // Look for ForeFlight JSON broadcast: {"App":"ForeFlight","GDL90":{"port":4000}}
     // Simple parsing - just look for the key fields
     if (strstr(buf, "ForeFlight") != NULL || strstr(buf, "GDL90") != NULL) {
@@ -9518,7 +9549,8 @@ static void gdl90ProcessDiscovery(void) {
             port_str = strchr(port_str, ':');
             if (port_str) {
                 port = atoi(port_str + 1);
-                if (port <= 0 || port > 65535) port = GDL90_SEND_PORT;
+                // no well known ports, those belong to other services
+                if (port < 1024 || port > 65535) port = GDL90_SEND_PORT;
             }
         }
 
